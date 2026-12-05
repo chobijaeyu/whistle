@@ -4,6 +4,7 @@ import { ThinkingLevel } from "@google/genai";
 
 export interface WhistleConfig {
   geminiApiKey: string;
+  apiVersion: string;
   liveModel: string;
   liveVoice: string | null;
   liveThinking: ThinkingLevel;
@@ -38,6 +39,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const port = Number(env["WHISTLE_PORT"] ?? 7327);
   return {
     geminiApiKey: text(env["GEMINI_API_KEY"]) ?? "",
+    apiVersion: text(env["WHISTLE_API_VERSION"]) ?? "v1beta",
     liveModel: text(env["WHISTLE_LIVE_MODEL"]) ?? "gemini-4-live",
     liveVoice: text(env["WHISTLE_LIVE_VOICE"]),
     liveThinking: parseThinking(env["WHISTLE_LIVE_THINKING"], ThinkingLevel.MINIMAL),

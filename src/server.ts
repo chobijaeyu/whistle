@@ -31,7 +31,12 @@ type ClientMessage =
   | { type: "brief_agent"; paneId: string };
 
 export function startServer(config: WhistleConfig) {
-  const ai = config.geminiApiKey ? new GoogleGenAI({ apiKey: config.geminiApiKey }) : null;
+  const ai = config.geminiApiKey
+    ? new GoogleGenAI({
+        apiKey: config.geminiApiKey,
+        httpOptions: { apiVersion: config.apiVersion },
+      })
+    : null;
   const herdr = new HerdrClient(config.herdrSocket);
   const clients = new Set<ServerWebSocket<ClientSocketData>>();
   let lastHerdrError: string | undefined;
