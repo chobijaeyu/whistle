@@ -128,9 +128,6 @@ export class LiveBridge {
         tools: [{ functionDeclarations: TOOLS }],
       },
       callbacks: {
-        onopen: () => {
-          this.emit({ type: "live_ready", model: this.config.liveModel });
-        },
         onmessage: (message: LiveServerMessage) => {
           this.handleMessage(message);
         },
@@ -145,6 +142,7 @@ export class LiveBridge {
         },
       },
     });
+    this.emit({ type: "live_ready", model: this.config.liveModel });
   }
 
   pushAudio(base64Pcm16: string): void {
