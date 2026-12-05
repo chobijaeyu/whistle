@@ -1,0 +1,20 @@
+{
+  "name": "whistle",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Conversational voice companion for herdr AI coding agents (Ovis-compatible)",
+  "scripts": {
+    "dev": "bun --watch src/index.ts",
+    "start": "bun src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@google/genai": "latest"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.8.0"
+  }
+}
