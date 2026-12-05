@@ -7,7 +7,7 @@ import {
   type LiveServerMessage,
   type Session,
 } from "@google/genai";
-import type { WhistleConfig } from "./config.ts";
+import type { SpeechPace, WhistleConfig } from "./config.ts";
 import { agentLabel, type AgentRuntime, type HerdrAgent } from "./herdr.ts";
 import { cleanTranscript, type AgentBrief } from "./summarizer.ts";
 
@@ -58,7 +58,15 @@ const TOOLS: FunctionDeclaration[] = [
   },
 ];
 
-function buildSystemInstruction(config: WhistleConfig, agents: HerdrAgent[]): string {
+const PACE_INSTRUCTIONS: Record<SpeechPace, string> = {
+  normal: "Speak at a natural, relaxed conversational pace.",
+  brisk:
+    "Speak at a brisk, crisp, energetic pace (roughly 1.25x normal speed) with minimal pauses between phrases, like a sharp colleague giving a fast standup update.",
+  fast:
+    "Speak quickly and concisely (roughly 1.45x normal speed) with tight rhythm, zero filler words, and no long pauses.",
+};
+
+function buildSystemInstruction(config: WhistleConfig, agents: HerdrAgent[], pace: SpeechPace): string {
   const roster =
     agents.length === 0
       ? "None currently detected."
@@ -69,6 +77,7 @@ function buildSystemInstruction(config: WhistleConfig, agents: HerdrAgent[]): st
   return [
     `You are Whistle, a calm, sharp, colleague-like voice companion helping a software engineer manage AI coding agents in herdr.`,
     `Always speak in ${config.language} unless the user switches languages.`,
+    `Speaking pace: ${PACE_INSTRUCTIONS[pace]}`,
     `Core behavior:`,
     `1. Be brief and conversational — 1 to 3 short sentences per turn. Never read raw code, file paths, or stack traces verbatim unless explicitly asked.`,
     `2. When you receive an [AGENT UPDATE] brief, naturally announce what finished or what needs the user's decision, and wait for their reply.`,
@@ -86,6 +95,7 @@ export class LiveBridge {
   private readonly config: WhistleConfig;
   private readonly herdr: AgentRuntime;
   private readonly emit: (event: LiveOutboundEvent) => void;
+  private pace: SpeechPace;
   private session: Session | null = null;
   private closed = false;
 
@@ -94,11 +104,13 @@ export class LiveBridge {
     config: WhistleConfig,
     herdr: AgentRuntime,
     emit: (event: LiveOutboundEvent) => void,
+    pace: SpeechPace = config.speechPace,
   ) {
     this.ai = ai;
     this.config = config;
     this.herdr = herdr;
     this.emit = emit;
+    this.pace = pace;
   }
 
   isOpen(): boolean {
@@ -124,7 +136,7 @@ export class LiveBridge {
         contextWindowCompression: { slidingWindow: {} },
         inputAudioTranscription: {},
         outputAudioTranscription: {},
-        systemInstruction: buildSystemInstruction(this.config, agents),
+        systemInstruction: buildSystemInstruction(this.config, agents, this.pace),
         tools: [{ functionDeclarations: TOOLS }],
       },
       callbacks: {
@@ -182,11 +194,16 @@ export class LiveBridge {
     });
   }
 
+  setPace(pace: SpeechPace): void {
+    this.pace = pace;
+    this.updateRoster(this.herdr.getCachedAgents());
+  }
+
   updateRoster(agents: HerdrAgent[]): void {
     if (!this.session || this.closed) return;
     try {
       this.session.sendContextUpdate({
-        systemInstruction: buildSystemInstruction(this.config, agents),
+        systemInstruction: buildSystemInstruction(this.config, agents, this.pace),
       });
     } catch {
       // Older preview endpoints may ignore mid-session context updates; list_agents remains authoritative.

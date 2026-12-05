@@ -222,6 +222,10 @@
           <button id="muteBtn" class="btn" type="button" disabled>Mute Mic</button>
           <button id="vadBtn" class="btn on" type="button" title="Only stream audio while speaking to save tokens">Noise Gate: ON</button>
         </div>
+        <div class="controls">
+          <button id="paceBtn" class="btn on" type="button" title="Native Gemini Live speaking pace (updates mid-call)">Pace: Brisk</button>
+          <button id="rateBtn" class="btn" type="button" title="Browser audio playback speed">Speed: 1.0x</button>
+        </div>
         <div class="meter-track"><div id="meterFill" class="meter-fill"></div></div>
         <div id="callState" class="hint">Idle — click Start Call to open Gemini 4 Live (browser AEC enabled).</div>
       </div>
@@ -249,6 +253,8 @@
     const callBtn = document.getElementById("callBtn");
     const muteBtn = document.getElementById("muteBtn");
     const vadBtn = document.getElementById("vadBtn");
+    const paceBtn = document.getElementById("paceBtn");
+    const rateBtn = document.getElementById("rateBtn");
     const meterFill = document.getElementById("meterFill");
     const callState = document.getElementById("callState");
     const herdrDot = document.getElementById("herdrDot");
@@ -260,9 +266,22 @@
     const textForm = document.getElementById("textForm");
     const textInput = document.getElementById("textInput");
 
+    const PACES = ["normal", "brisk", "fast"];
+    const PACE_LABELS = { normal: "Normal", brisk: "Brisk", fast: "Fast" };
+    const PLAYBACK_RATES = [1.0, 1.15, 1.25, 1.4];
+
     let inCall = false;
     let muted = false;
     let noiseGate = true;
+    let speechPace = localStorage.getItem("whistle.pace") || "brisk";
+    if (!PACES.includes(speechPace)) speechPace = "brisk";
+    let playbackRate = Number(localStorage.getItem("whistle.rate") || "1.0");
+    if (!PLAYBACK_RATES.includes(playbackRate)) playbackRate = 1.0;
+
+    let cachedAgents = [];
+    let busyPanes = new Set();
+    const briefCooldownUntil = new Map();
+
     let captureCtx = null;
     let micStream = null;
     let workletNode = null;
@@ -276,6 +295,14 @@
 
     const RMS_THRESHOLD = 0.012;
     const GATE_HANG_MS = 900;
+
+    function syncSpeedButtons() {
+      paceBtn.textContent = `Pace: ${PACE_LABELS[speechPace]}`;
+      paceBtn.classList.toggle("on", speechPace !== "normal");
+      rateBtn.textContent = `Speed: ${playbackRate.toFixed(playbackRate % 1 === 0 ? 1 : 2)}x`;
+      rateBtn.classList.toggle("on", playbackRate > 1.0);
+    }
+    syncSpeedButtons();
 
     function addEntry(kind, tag, text) {
       const div = document.createElement("div");
@@ -328,11 +355,12 @@
       buffer.copyToChannel(float32, 0);
       const src = playCtx.createBufferSource();
       src.buffer = buffer;
+      src.playbackRate.value = playbackRate;
       src.connect(playCtx.destination);
 
       const startAt = Math.max(playCtx.currentTime + 0.02, nextPlayAt);
       src.start(startAt);
-      nextPlayAt = startAt + buffer.duration;
+      nextPlayAt = startAt + buffer.duration / playbackRate;
       activeSources.push(src);
       callBtn.classList.add("speaking");
 
@@ -427,12 +455,14 @@
     }
 
     function renderAgents(agents) {
+      cachedAgents = agents || [];
       agentsList.innerHTML = "";
-      if (!agents || agents.length === 0) {
+      if (cachedAgents.length === 0) {
         agentsList.innerHTML = `<div class="hint">No active agents in herdr right now.</div>`;
         return;
       }
-      for (const a of agents) {
+      const now = Date.now();
+      for (const a of cachedAgents) {
         const row = document.createElement("div");
         row.className = "agent-row";
         const info = document.createElement("div");
@@ -454,12 +484,20 @@
         badge.className = `badge ${a.agent_status}`;
         badge.textContent = a.agent_status;
 
+        const isBusy = busyPanes.has(a.pane_id) || (briefCooldownUntil.get(a.pane_id) || 0) > now;
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "btn";
-        btn.textContent = "Brief";
+        btn.textContent = isBusy ? "..." : "Brief";
+        btn.disabled = isBusy;
         btn.onclick = () => {
+          const t = Date.now();
+          if (busyPanes.has(a.pane_id) || (briefCooldownUntil.get(a.pane_id) || 0) > t) return;
+          briefCooldownUntil.set(a.pane_id, t + 2500);
+          btn.disabled = true;
+          btn.textContent = "...";
           ws.send(JSON.stringify({ type: "brief_agent", paneId: a.pane_id }));
+          setTimeout(() => renderAgents(cachedAgents), 2600);
         };
 
         right.append(badge, btn);
@@ -476,7 +514,7 @@
           if (!playCtx) playCtx = new AudioContext({ sampleRate: 24000 });
           await playCtx.resume();
           await startMic();
-          ws.send(JSON.stringify({ type: "start_call" }));
+          ws.send(JSON.stringify({ type: "start_call", pace: speechPace }));
         } catch (err) {
           stopMic();
           callBtn.disabled = false;
@@ -519,6 +557,21 @@
       vadBtn.classList.toggle("on", noiseGate);
     };
 
+    paceBtn.onclick = () => {
+      speechPace = PACES[(PACES.indexOf(speechPace) + 1) % PACES.length];
+      localStorage.setItem("whistle.pace", speechPace);
+      syncSpeedButtons();
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "set_pace", pace: speechPace }));
+      }
+    };
+
+    rateBtn.onclick = () => {
+      playbackRate = PLAYBACK_RATES[(PLAYBACK_RATES.indexOf(playbackRate) + 1) % PLAYBACK_RATES.length];
+      localStorage.setItem("whistle.rate", String(playbackRate));
+      syncSpeedButtons();
+    };
+
     textForm.onsubmit = (e) => {
       e.preventDefault();
       const val = textInput.value.trim();
@@ -541,7 +594,11 @@
         if (!msg.config.hasApiKey) {
           callState.textContent = "GEMINI_API_KEY not set in .env";
         }
+        busyPanes = new Set(msg.busyPanes || []);
         renderAgents(msg.agents);
+      } else if (msg.type === "brief_state") {
+        busyPanes = new Set(msg.busyPanes || []);
+        renderAgents(cachedAgents);
       } else if (msg.type === "live_ready") {
         inCall = true;
         callBtn.disabled = false;
