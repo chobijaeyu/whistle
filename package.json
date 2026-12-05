@@ -1,9 +1,14 @@
 {
   "name": "whistle",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "description": "Conversational voice companion for herdr AI coding agents (Ovis-compatible)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chobijaeyu/whistle.git"
+  },
   "scripts": {
     "dev": "bun --watch src/index.ts",
     "start": "bun src/index.ts",
