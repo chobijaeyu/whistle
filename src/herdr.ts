@@ -28,6 +28,32 @@ export interface HerdrListeners {
   onAgentReady?: (event: AgentReadyEvent) => void;
 }
 
+export interface AgentRuntime {
+  readonly kind: "herdr-core" | "herdr";
+  isConnected(): boolean;
+  getCachedAgents(): HerdrAgent[];
+  getAgent(paneOrTarget: string): HerdrAgent | undefined;
+  listAgents(): Promise<HerdrAgent[]>;
+  readAgent(target: string, lines?: number): Promise<string>;
+  promptAgent(target: string, text: string): Promise<HerdrAgent | null>;
+  start(listeners: HerdrListeners): void;
+  stop(): void;
+}
+
+export function matchAgent(agents: Map<string, HerdrAgent>, paneOrTarget: string): HerdrAgent | undefined {
+  const direct = agents.get(paneOrTarget);
+  if (direct) return direct;
+  const needle = paneOrTarget.toLowerCase();
+  return [...agents.values()].find(
+    (a) =>
+      a.terminal_id === paneOrTarget ||
+      a.pane_id.startsWith(paneOrTarget) ||
+      (a.name && a.name.toLowerCase().includes(needle)) ||
+      (a.title && a.title.toLowerCase().includes(needle)) ||
+      (a.display_agent && a.display_agent.toLowerCase().includes(needle)),
+  );
+}
+
 interface TrackedState {
   status: AgentStatus;
   completionSeq: number | null;
@@ -84,7 +110,8 @@ export function agentLabel(agent: HerdrAgent): string {
 /**
  * Minimal newline-delimited JSON client for the local herdr Unix socket (protocol 22).
  */
-export class HerdrClient {
+export class HerdrClient implements AgentRuntime {
+  readonly kind = "herdr" as const;
   private readonly socketPath: string;
   private readonly tracker = new AgentStateTracker();
   private readonly agents = new Map<string, HerdrAgent>();
@@ -108,17 +135,7 @@ export class HerdrClient {
   }
 
   getAgent(paneOrTarget: string): HerdrAgent | undefined {
-    const direct = this.agents.get(paneOrTarget);
-    if (direct) return direct;
-    const needle = paneOrTarget.toLowerCase();
-    return [...this.agents.values()].find(
-      (a) =>
-        a.terminal_id === paneOrTarget ||
-        a.pane_id.startsWith(paneOrTarget) ||
-        (a.name && a.name.toLowerCase().includes(needle)) ||
-        (a.title && a.title.toLowerCase().includes(needle)) ||
-        (a.display_agent && a.display_agent.toLowerCase().includes(needle)),
-    );
+    return matchAgent(this.agents, paneOrTarget);
   }
 
   async request<T = Record<string, unknown>>(method: string, params: Record<string, unknown> = {}): Promise<T> {

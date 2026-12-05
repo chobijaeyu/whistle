@@ -8,7 +8,7 @@ import {
   type Session,
 } from "@google/genai";
 import type { WhistleConfig } from "./config.ts";
-import { agentLabel, type HerdrAgent, type HerdrClient } from "./herdr.ts";
+import { agentLabel, type AgentRuntime, type HerdrAgent } from "./herdr.ts";
 import { cleanTranscript, type AgentBrief } from "./summarizer.ts";
 
 export type LiveOutboundEvent =
@@ -84,7 +84,7 @@ function buildSystemInstruction(config: WhistleConfig, agents: HerdrAgent[]): st
 export class LiveBridge {
   private readonly ai: GoogleGenAI;
   private readonly config: WhistleConfig;
-  private readonly herdr: HerdrClient;
+  private readonly herdr: AgentRuntime;
   private readonly emit: (event: LiveOutboundEvent) => void;
   private session: Session | null = null;
   private closed = false;
@@ -92,7 +92,7 @@ export class LiveBridge {
   constructor(
     ai: GoogleGenAI,
     config: WhistleConfig,
-    herdr: HerdrClient,
+    herdr: AgentRuntime,
     emit: (event: LiveOutboundEvent) => void,
   ) {
     this.ai = ai;

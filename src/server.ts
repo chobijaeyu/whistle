@@ -2,7 +2,8 @@ import { GoogleGenAI } from "@google/genai";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import type { WhistleConfig } from "./config.ts";
-import { HerdrClient, type HerdrAgent } from "./herdr.ts";
+import type { HerdrAgent } from "./herdr.ts";
+import { createRuntime } from "./herdr-core.ts";
 import { LiveBridge, type LiveOutboundEvent } from "./live.ts";
 import { summarizeAgentOutput, type AgentBrief } from "./summarizer.ts";
 
@@ -16,6 +17,7 @@ type ServerMessage =
   | { type: "brief"; brief: AgentBrief };
 
 interface PublicConfig {
+  runtime: "herdr-core" | "herdr";
   liveModel: string;
   summaryModel: string;
   language: string;
@@ -37,11 +39,12 @@ export function startServer(config: WhistleConfig) {
         httpOptions: { apiVersion: config.apiVersion },
       })
     : null;
-  const herdr = new HerdrClient(config.herdrSocket);
+  const herdr = createRuntime(config);
   const clients = new Set<ServerWebSocket<ClientSocketData>>();
   let lastHerdrError: string | undefined;
 
   const publicConfig: PublicConfig = {
+    runtime: herdr.kind,
     liveModel: config.liveModel,
     summaryModel: config.summaryModel,
     language: config.language,
@@ -93,8 +96,8 @@ export function startServer(config: WhistleConfig) {
   herdr.start({
     onConnectionChange: (connected, error) => {
       lastHerdrError = connected ? undefined : error;
-      if (connected) console.log(`[whistle] connected to herdr (${config.herdrSocket})`);
-      else if (error) console.warn(`[whistle] herdr disconnected: ${error}`);
+      if (connected) console.log(`[whistle] connected to ${herdr.kind}`);
+      else if (error) console.warn(`[whistle] ${herdr.kind} disconnected: ${error}`);
       broadcastStatus();
     },
     onAgentsChange: (agents) => {
@@ -254,5 +257,5 @@ export function startServer(config: WhistleConfig) {
     server.stop(true);
   };
 
-  return { server, stop };
+  return { server, runtimeKind: herdr.kind, stop };
 }

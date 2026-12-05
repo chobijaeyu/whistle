@@ -531,10 +531,11 @@
     ws.onmessage = ({ data }) => {
       const msg = JSON.parse(data);
       if (msg.type === "status") {
+        const rt = msg.config.runtime || "herdr";
         herdrDot.className = `dot ${msg.herdrConnected ? "ok" : "warn"}`;
         herdrStatus.textContent = msg.herdrConnected
-          ? `herdr connected (${msg.agents.length} agent${msg.agents.length === 1 ? "" : "s"})`
-          : `herdr offline${msg.herdrError ? `: ${msg.herdrError}` : ""}`;
+          ? `${rt} connected (${msg.agents.length} agent${msg.agents.length === 1 ? "" : "s"})`
+          : `${rt} offline${msg.herdrError ? `: ${msg.herdrError}` : ""}`;
         liveModelPill.textContent = `live: ${msg.config.liveModel}`;
         summaryModelPill.textContent = `summary: ${msg.config.summaryModel}`;
         if (!msg.config.hasApiKey) {
