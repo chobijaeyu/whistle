@@ -1,0 +1,593 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>whistle — herdr voice companion</title>
+  <style>
+    :root {
+      --bg: #0c0f14;
+      --panel: #141922;
+      --border: #232b39;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.02em; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); display: inline-block; }
+    .dot.ok { background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .dot.warn { background: var(--amber); }
+    .dot.err { background: var(--red); }
+    .meta { display: flex; gap: 10px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+    .pill {
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: #1c2432;
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: var(--text);
+    }
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 320px 1fr;
+      gap: 14px;
+      padding: 14px;
+      max-width: 1120px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    @media (max-width: 780px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-height: 0;
+    }
+    .card h2 {
+      margin: 0;
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+    }
+    .call-zone {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+      padding: 12px 0;
+    }
+    .orb {
+      width: 116px;
+      height: 116px;
+      border-radius: 50%;
+      border: 2px solid var(--border);
+      background: radial-gradient(circle at 30% 30%, #1e293b, #0f172a);
+      color: var(--text);
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.15s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+    .orb:hover { border-color: var(--accent); }
+    .orb.active {
+      border-color: var(--green);
+      box-shadow: 0 0 0 6px rgba(52, 211, 153, 0.14), 0 0 28px rgba(56, 189, 248, 0.25);
+    }
+    .orb.speaking {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 10px rgba(56, 189, 248, 0.2), 0 0 36px rgba(56, 189, 248, 0.4);
+      transform: scale(1.03);
+    }
+    .controls { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+    button.btn {
+      background: #1c2432;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button.btn:hover { border-color: var(--accent); }
+    button.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.btn.on { background: rgba(56, 189, 248, 0.18); border-color: var(--accent); }
+    .meter-track {
+      width: 100%;
+      height: 6px;
+      background: #0c0f14;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .meter-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--green), var(--accent));
+      transition: width 60ms linear;
+    }
+    .agents { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; max-height: 360px; }
+    .agent-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px 10px;
+      border-radius: 10px;
+      background: #0f141d;
+      border: 1px solid var(--border);
+    }
+    .agent-info { min-width: 0; }
+    .agent-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .agent-sub { font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace; }
+    .badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      text-transform: uppercase;
+    }
+    .badge.working { color: var(--accent); border-color: rgba(56, 189, 248, 0.4); }
+    .badge.done { color: var(--green); border-color: rgba(52, 211, 153, 0.4); }
+    .badge.blocked { color: var(--amber); border-color: rgba(251, 191, 36, 0.5); }
+    .log {
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-height: 280px;
+      max-height: 62dvh;
+      padding-right: 4px;
+    }
+    .entry {
+      padding: 9px 12px;
+      border-radius: 10px;
+      font-size: 13.5px;
+      line-height: 1.45;
+      background: #0f141d;
+      border: 1px solid var(--border);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .entry.user { border-left: 3px solid var(--green); }
+    .entry.assistant { border-left: 3px solid var(--accent); }
+    .entry.brief { border-left: 3px solid var(--amber); background: rgba(251, 191, 36, 0.06); }
+    .entry.tool { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted); }
+    .entry.error { border-left: 3px solid var(--red); color: #fecaca; }
+    .entry .tag { font-size: 11px; color: var(--muted); margin-bottom: 3px; display: block; }
+    form.text-bar { display: flex; gap: 8px; }
+    form.text-bar input {
+      flex: 1;
+      background: #0c0f14;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 12px;
+      font-size: 13.5px;
+    }
+    form.text-bar input:focus { outline: none; border-color: var(--accent); }
+    .hint { font-size: 12px; color: var(--muted); line-height: 1.4; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span id="herdrDot" class="dot"></span>
+      <span>whistle</span>
+      <span id="herdrStatus" class="meta">connecting to herdr...</span>
+    </div>
+    <div class="meta">
+      <span class="pill" id="liveModelPill">live: -</span>
+      <span class="pill" id="summaryModelPill">summary: -</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>Voice Link</h2>
+      <div class="call-zone">
+        <button id="callBtn" class="orb" type="button">Start Call</button>
+        <div class="controls">
+          <button id="muteBtn" class="btn" type="button" disabled>Mute Mic</button>
+          <button id="vadBtn" class="btn on" type="button" title="Only stream audio while speaking to save tokens">Noise Gate: ON</button>
+        </div>
+        <div class="meter-track"><div id="meterFill" class="meter-fill"></div></div>
+        <div id="callState" class="hint">Idle — click Start Call to open Gemini 4 Live (browser AEC enabled).</div>
+      </div>
+
+      <h2>Herdr Agents</h2>
+      <div id="agentsList" class="agents">
+        <div class="hint">No active agents detected yet.</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Conversation & Briefings</h2>
+      <div id="log" class="log"></div>
+      <form id="textForm" class="text-bar">
+        <input id="textInput" type="text" placeholder="Type a message to Whistle (optional fallback)..." autocomplete="off" />
+        <button class="btn" type="submit">Send</button>
+      </form>
+    </section>
+  </main>
+
+  <script>
+    const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${wsProto}//${location.host}/ws`);
+
+    const callBtn = document.getElementById("callBtn");
+    const muteBtn = document.getElementById("muteBtn");
+    const vadBtn = document.getElementById("vadBtn");
+    const meterFill = document.getElementById("meterFill");
+    const callState = document.getElementById("callState");
+    const herdrDot = document.getElementById("herdrDot");
+    const herdrStatus = document.getElementById("herdrStatus");
+    const liveModelPill = document.getElementById("liveModelPill");
+    const summaryModelPill = document.getElementById("summaryModelPill");
+    const agentsList = document.getElementById("agentsList");
+    const logEl = document.getElementById("log");
+    const textForm = document.getElementById("textForm");
+    const textInput = document.getElementById("textInput");
+
+    let inCall = false;
+    let muted = false;
+    let noiseGate = true;
+    let captureCtx = null;
+    let micStream = null;
+    let workletNode = null;
+    let playCtx = null;
+    let nextPlayAt = 0;
+    let activeSources = [];
+    let gateOpen = false;
+    let lastLoudAt = 0;
+    let lastAssistantEntry = null;
+    let lastUserEntry = null;
+
+    const RMS_THRESHOLD = 0.012;
+    const GATE_HANG_MS = 900;
+
+    function addEntry(kind, tag, text) {
+      const div = document.createElement("div");
+      div.className = `entry ${kind}`;
+      const label = document.createElement("span");
+      label.className = "tag";
+      label.textContent = tag;
+      const body = document.createElement("span");
+      body.textContent = text;
+      div.append(label, body);
+      logEl.appendChild(div);
+      logEl.scrollTop = logEl.scrollHeight;
+      return body;
+    }
+
+    function arrayBufferToBase64(buf) {
+      const bytes = new Uint8Array(buf);
+      let binary = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+      }
+      return btoa(binary);
+    }
+
+    function base64ToInt16(b64) {
+      const binary = atob(b64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      return new Int16Array(bytes.buffer);
+    }
+
+    function flushPlayback() {
+      for (const src of activeSources) {
+        try { src.stop(); } catch {}
+      }
+      activeSources = [];
+      if (playCtx) nextPlayAt = playCtx.currentTime;
+      callBtn.classList.remove("speaking");
+    }
+
+    function playPcm24k(base64) {
+      if (!playCtx) playCtx = new AudioContext({ sampleRate: 24000 });
+      if (playCtx.state === "suspended") void playCtx.resume();
+      const pcm = base64ToInt16(base64);
+      const float32 = new Float32Array(pcm.length);
+      for (let i = 0; i < pcm.length; i++) float32[i] = pcm[i] / 32768;
+
+      const buffer = playCtx.createBuffer(1, float32.length, 24000);
+      buffer.copyToChannel(float32, 0);
+      const src = playCtx.createBufferSource();
+      src.buffer = buffer;
+      src.connect(playCtx.destination);
+
+      const startAt = Math.max(playCtx.currentTime + 0.02, nextPlayAt);
+      src.start(startAt);
+      nextPlayAt = startAt + buffer.duration;
+      activeSources.push(src);
+      callBtn.classList.add("speaking");
+
+      src.onended = () => {
+        activeSources = activeSources.filter((s) => s !== src);
+        if (activeSources.length === 0) callBtn.classList.remove("speaking");
+      };
+    }
+
+    async function startMic() {
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      captureCtx = new AudioContext();
+      const source = captureCtx.createMediaStreamSource(micStream);
+
+      const workletCode = `
+        class Pcm16Downsampler extends AudioWorkletProcessor {
+          constructor() {
+            super();
+            this.ratio = sampleRate / 16000;
+            this.buf = [];
+            this.phase = 0;
+          }
+          process(inputs) {
+            const input = inputs[0]?.[0];
+            if (!input) return true;
+            let sumSq = 0;
+            for (let i = 0; i < input.length; i++) sumSq += input[i] * input[i];
+            const rms = Math.sqrt(sumSq / input.length);
+
+            while (this.phase < input.length) {
+              const s = Math.max(-1, Math.min(1, input[Math.floor(this.phase)]));
+              this.buf.push(s < 0 ? s * 0x8000 : s * 0x7fff);
+              this.phase += this.ratio;
+            }
+            this.phase -= input.length;
+
+            if (this.buf.length >= 1600) {
+              const out = new Int16Array(this.buf);
+              this.buf = [];
+              this.port.postMessage({ pcm: out.buffer, rms }, [out.buffer]);
+            }
+            return true;
+          }
+        }
+        registerProcessor("pcm16-downsampler", Pcm16Downsampler);
+      `;
+      const blobUrl = URL.createObjectURL(new Blob([workletCode], { type: "application/javascript" }));
+      await captureCtx.audioWorklet.addModule(blobUrl);
+      URL.revokeObjectURL(blobUrl);
+
+      workletNode = new AudioWorkletNode(captureCtx, "pcm16-downsampler");
+      workletNode.port.onmessage = ({ data }) => {
+        const { pcm, rms } = data;
+        meterFill.style.width = `${Math.min(100, Math.round(rms * 420))}%`;
+        if (!inCall || muted || ws.readyState !== WebSocket.OPEN) return;
+
+        const now = performance.now();
+        if (!noiseGate) {
+          ws.send(JSON.stringify({ type: "audio", data: arrayBufferToBase64(pcm) }));
+          return;
+        }
+        if (rms >= RMS_THRESHOLD) {
+          gateOpen = true;
+          lastLoudAt = now;
+        }
+        if (gateOpen) {
+          ws.send(JSON.stringify({ type: "audio", data: arrayBufferToBase64(pcm) }));
+          if (now - lastLoudAt > GATE_HANG_MS) {
+            gateOpen = false;
+            ws.send(JSON.stringify({ type: "audio_end" }));
+          }
+        }
+      };
+
+      source.connect(workletNode);
+      workletNode.connect(captureCtx.destination);
+    }
+
+    function stopMic() {
+      if (workletNode) { workletNode.disconnect(); workletNode = null; }
+      if (captureCtx) { void captureCtx.close(); captureCtx = null; }
+      if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
+      meterFill.style.width = "0%";
+      gateOpen = false;
+    }
+
+    function renderAgents(agents) {
+      agentsList.innerHTML = "";
+      if (!agents || agents.length === 0) {
+        agentsList.innerHTML = `<div class="hint">No active agents in herdr right now.</div>`;
+        return;
+      }
+      for (const a of agents) {
+        const row = document.createElement("div");
+        row.className = "agent-row";
+        const info = document.createElement("div");
+        info.className = "agent-info";
+        const name = document.createElement("div");
+        name.className = "agent-name";
+        name.textContent = a.name || a.title || a.display_agent || a.agent || a.pane_id;
+        const sub = document.createElement("div");
+        sub.className = "agent-sub";
+        sub.textContent = `${a.display_agent || a.agent || "pane"} · ${a.pane_id.slice(0, 8)}`;
+        info.append(name, sub);
+
+        const right = document.createElement("div");
+        right.style.display = "flex";
+        right.style.alignItems = "center";
+        right.style.gap = "6px";
+
+        const badge = document.createElement("span");
+        badge.className = `badge ${a.agent_status}`;
+        badge.textContent = a.agent_status;
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn";
+        btn.textContent = "Brief";
+        btn.onclick = () => {
+          ws.send(JSON.stringify({ type: "brief_agent", paneId: a.pane_id }));
+        };
+
+        right.append(badge, btn);
+        row.append(info, right);
+        agentsList.appendChild(row);
+      }
+    }
+
+    callBtn.onclick = async () => {
+      if (!inCall) {
+        callBtn.disabled = true;
+        callState.textContent = "Requesting mic & connecting to Gemini 4 Live...";
+        try {
+          if (!playCtx) playCtx = new AudioContext({ sampleRate: 24000 });
+          await playCtx.resume();
+          await startMic();
+          ws.send(JSON.stringify({ type: "start_call" }));
+        } catch (err) {
+          stopMic();
+          callBtn.disabled = false;
+          callState.textContent = `Mic error: ${err.message}`;
+          addEntry("error", "error", err.message);
+        }
+      } else {
+        ws.send(JSON.stringify({ type: "stop_call" }));
+        endCallUi("Call ended.");
+      }
+    };
+
+    function endCallUi(reason) {
+      inCall = false;
+      muted = false;
+      stopMic();
+      flushPlayback();
+      callBtn.disabled = false;
+      callBtn.classList.remove("active", "speaking");
+      callBtn.textContent = "Start Call";
+      muteBtn.disabled = true;
+      muteBtn.textContent = "Mute Mic";
+      muteBtn.classList.remove("on");
+      callState.textContent = reason;
+    }
+
+    muteBtn.onclick = () => {
+      muted = !muted;
+      muteBtn.textContent = muted ? "Unmute Mic" : "Mute Mic";
+      muteBtn.classList.toggle("on", muted);
+      if (muted && gateOpen) {
+        gateOpen = false;
+        ws.send(JSON.stringify({ type: "audio_end" }));
+      }
+    };
+
+    vadBtn.onclick = () => {
+      noiseGate = !noiseGate;
+      vadBtn.textContent = `Noise Gate: ${noiseGate ? "ON" : "OFF"}`;
+      vadBtn.classList.toggle("on", noiseGate);
+    };
+
+    textForm.onsubmit = (e) => {
+      e.preventDefault();
+      const val = textInput.value.trim();
+      if (!val) return;
+      textInput.value = "";
+      addEntry("user", "you (text)", val);
+      ws.send(JSON.stringify({ type: "text", text: val }));
+    };
+
+    ws.onmessage = ({ data }) => {
+      const msg = JSON.parse(data);
+      if (msg.type === "status") {
+        herdrDot.className = `dot ${msg.herdrConnected ? "ok" : "warn"}`;
+        herdrStatus.textContent = msg.herdrConnected
+          ? `herdr connected (${msg.agents.length} agent${msg.agents.length === 1 ? "" : "s"})`
+          : `herdr offline${msg.herdrError ? `: ${msg.herdrError}` : ""}`;
+        liveModelPill.textContent = `live: ${msg.config.liveModel}`;
+        summaryModelPill.textContent = `summary: ${msg.config.summaryModel}`;
+        if (!msg.config.hasApiKey) {
+          callState.textContent = "GEMINI_API_KEY not set in .env";
+        }
+        renderAgents(msg.agents);
+      } else if (msg.type === "live_ready") {
+        inCall = true;
+        callBtn.disabled = false;
+        callBtn.classList.add("active");
+        callBtn.textContent = "End Call";
+        muteBtn.disabled = false;
+        callState.textContent = `Live connected (${msg.model}) — speak naturally, barge-in supported.`;
+      } else if (msg.type === "audio") {
+        playPcm24k(msg.data);
+      } else if (msg.type === "interrupted") {
+        flushPlayback();
+        lastAssistantEntry = null;
+      } else if (msg.type === "turn_complete") {
+        lastAssistantEntry = null;
+        lastUserEntry = null;
+      } else if (msg.type === "transcript") {
+        if (msg.role === "user") {
+          if (!lastUserEntry) lastUserEntry = addEntry("user", "you", msg.text);
+          else lastUserEntry.textContent += msg.text;
+          lastAssistantEntry = null;
+        } else {
+          if (!lastAssistantEntry) lastAssistantEntry = addEntry("assistant", "whistle", msg.text);
+          else lastAssistantEntry.textContent += msg.text;
+          lastUserEntry = null;
+        }
+        logEl.scrollTop = logEl.scrollHeight;
+      } else if (msg.type === "brief") {
+        const b = msg.brief;
+        const extra = b.decision ? `\n→ Decision: ${b.decision}` : "";
+        addEntry("brief", `brief · ${b.label} (${b.model})`, `${b.spoken}${extra}`);
+      } else if (msg.type === "tool_call") {
+        if (msg.status !== "running") {
+          addEntry("tool", `tool · ${msg.name} [${msg.status}]`, msg.summary || JSON.stringify(msg.args));
+        }
+      } else if (msg.type === "error") {
+        addEntry("error", "error", msg.message);
+        if (!inCall) callBtn.disabled = false;
+      } else if (msg.type === "live_closed") {
+        if (inCall) endCallUi(`Live closed (${msg.reason || "disconnected"}).`);
+      }
+    };
+
+    ws.onclose = () => {
+      herdrDot.className = "dot err";
+      herdrStatus.textContent = "whistle server disconnected";
+      if (inCall) endCallUi("Server disconnected.");
+    };
+  </script>
+</body>
+</html>
