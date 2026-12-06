@@ -18,7 +18,7 @@ herdr-core ────┼──► Ovis (full diffs, approval cards, mobile UI)
 ```
 
 - **Cold path (stateless summarizer)**: `gemini-4-hydrogen` by default (`low` thinking — fast, half the cost of Neon, Free Tier available). Switch to `gemini-4-neon` in one `.env` line (`WHISTLE_SUMMARY_MODEL=gemini-4-neon`) anytime.
-- **Hot path (bidirectional voice)**: `gemini-4-live` over `v1beta` `BidiGenerateContent` with browser WebRTC echo cancellation (`echoCancellation: true`), optional Noise Gate (only streams while speaking), Brief debounce gate, and live adjustable speaking pace (`Normal / Brisk / Fast`) + playback speed (`1.0x–1.4x`).
+- **Hot path (bidirectional voice)**: `gemini-4-live` over `v1beta` `BidiGenerateContent` with browser WebRTC echo cancellation (`echoCancellation: true`), optional Noise Gate (only streams while speaking), Brief debounce gate, and live adjustable speaking pace (`Normal / Brisk / Fast`) + playback speed (`1.0x–1.75x`).
 
 ## Quick start
 
