@@ -299,4 +299,28 @@ describe("LiveBridge session ownership and lifecycle", () => {
     expect(payload).toContain("Background still running: /tmp/x.log 新增行");
     bridge.close();
   });
+
+  test("seedBriefContext sends recently spoken briefs with turnComplete=false as silent context", async () => {
+    const { ai, handles } = createMockGenAI();
+    const bridge = new LiveBridge(ai, makeTestConfig(), makeStubRuntime(), () => {});
+
+    await bridge.connect();
+    const brief = {
+      ...makeBrief("t4n", "whistle Claude 测试已通过"),
+      status: "blocked" as const,
+      decision: "是否合并 PR？",
+      backgroundTasks: ["monitor A"],
+    };
+    expect(bridge.seedBriefContext([brief])).toBe(true);
+    expect(handles[0]!.sentClientContent.length).toBe(1);
+
+    const sent = handles[0]!.sentClientContent[0] as { turnComplete?: boolean; turns?: unknown };
+    expect(sent.turnComplete).toBe(false);
+    const payload = JSON.stringify(sent);
+    expect(payload).toContain("RECENTLY SPOKEN BRIEF CONTEXT");
+    expect(payload).toContain("t4n");
+    expect(payload).toContain("是否合并 PR？");
+    expect(payload).toContain("monitor A");
+    bridge.close();
+  });
 });

@@ -505,6 +505,30 @@ export class LiveBridge {
     return true;
   }
 
+  seedBriefContext(briefs: AgentBrief[]): boolean {
+    if (!this.session || this.closed || briefs.length === 0) return false;
+    const text = [
+      `[RECENTLY SPOKEN BRIEF CONTEXT — DO NOT REPEAT ALOUD UNLESS ASKED]`,
+      `The user already heard these brief(s) via TTS right before opening this voice session. Keep them as context and wait for the user's question or instruction:`,
+      ...briefs.flatMap((b, i) =>
+        [
+          `${i + 1}. Agent: ${b.label} (pane_id=${b.paneId}) | Status: ${b.status}`,
+          `   Summary: ${b.spoken}`,
+          b.backgroundTasks?.length
+            ? `   Background still running: ${b.backgroundTasks.join("; ")}`
+            : null,
+          b.decision ? `   Needs decision: ${b.decision}` : null,
+        ].filter((l): l is string => l !== null),
+      ),
+    ].join("\n");
+
+    this.session.sendClientContent({
+      turns: [{ role: "user", parts: [{ text }] }],
+      turnComplete: false,
+    });
+    return true;
+  }
+
   setPace(pace: SpeechPace): void {
     this.pace = pace;
     this.updateRoster(this.herdr.getCachedAgents());

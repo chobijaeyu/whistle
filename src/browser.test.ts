@@ -131,6 +131,23 @@ function createBrowserHarness() {
   let tracksStopped = 0;
   let lastWorkletNode: { port: { onmessage: ((ev: { data: { pcm: ArrayBuffer; rms: number } }) => void) | null } } | null =
     null;
+  let lastBufferSource: {
+    buffer: unknown;
+    playbackRate: { value: number };
+    connect: () => void;
+    start: () => void;
+    stop: () => void;
+    stopped: boolean;
+    onended: (() => void) | null;
+  } | null = null;
+  const spokenUtterances: Array<{
+    text: string;
+    lang: string;
+    rate: number;
+    onend: (() => void) | null;
+    onerror: (() => void) | null;
+  }> = [];
+  let speechSynthesisCancelCount = 0;
 
   class MockAudioContext {
     state = "running";
@@ -161,14 +178,32 @@ function createBrowserHarness() {
       connect: () => {},
     });
     createBuffer = () => ({ duration: 0.1, copyToChannel: () => {} });
-    createBufferSource = () => ({
-      buffer: null,
-      playbackRate: { value: 1 },
-      connect: () => {},
-      start: () => {},
-      stop: () => {},
-      onended: null,
-    });
+    createBufferSource = () => {
+      const src = {
+        buffer: null,
+        playbackRate: { value: 1 },
+        connect: () => {},
+        start: () => {},
+        stopped: false,
+        stop: () => {
+          src.stopped = true;
+        },
+        onended: null as (() => void) | null,
+      };
+      lastBufferSource = src;
+      return src;
+    };
+  }
+
+  class MockSpeechSynthesisUtterance {
+    text: string;
+    lang = "";
+    rate = 1;
+    onend: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor(text: string) {
+      this.text = text;
+    }
   }
 
   class MockAudioWorkletNode {
@@ -206,6 +241,15 @@ function createBrowserHarness() {
     WebSocket: MockWebSocket,
     AudioContext: MockAudioContext,
     AudioWorkletNode: MockAudioWorkletNode,
+    SpeechSynthesisUtterance: MockSpeechSynthesisUtterance,
+    speechSynthesis: {
+      speak: (utt: MockSpeechSynthesisUtterance) => {
+        spokenUtterances.push(utt);
+      },
+      cancel: () => {
+        speechSynthesisCancelCount += 1;
+      },
+    },
     URL: {
       createObjectURL: () => "blob:mock",
       revokeObjectURL: () => {},
@@ -272,6 +316,8 @@ function createBrowserHarness() {
         callPhase: string;
         voiceMode: string;
         noiseGate: boolean;
+        briefSpeaking: boolean;
+        briefListening: boolean;
       };
     },
     sentMessages,
@@ -287,6 +333,13 @@ function createBrowserHarness() {
     },
     get workletNode() {
       return lastWorkletNode;
+    },
+    get bufferSource() {
+      return lastBufferSource;
+    },
+    spokenUtterances,
+    get speechSynthesisCancelCount() {
+      return speechSynthesisCancelCount;
     },
   };
 }
@@ -424,5 +477,146 @@ describe("public/index.html call startup cancellation and mic lifecycle", () => 
     expect(names).toEqual(["whistle Claude", "billing Codex"]);
     expect(names.join(" ")).not.toContain("128与AVP CSV任务分派");
     expect(names.join(" ")).not.toContain("旧会话标题");
+  });
+
+  test("speak_brief plays TTS without opening mic or Live, then runs local listen window and closes mic on timeout", async () => {
+    const h = createBrowserHarness();
+    h.state.callPhase = "standby";
+    h.state.voiceMode = "standby";
+
+    h.receive({
+      type: "speak_brief",
+      brief: { paneId: "t1", label: "whistle Claude", status: "done", spoken: "测试通过了" },
+      spokenText: "测试通过了",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 40,
+    });
+    await Bun.sleep(5);
+
+    // During TTS playback: no mic requested, no start_call sent, Live stays closed.
+    expect(h.state.briefSpeaking).toBe(true);
+    expect(h.state.briefListening).toBe(false);
+    expect(h.micRequests).toBe(0);
+    expect(h.sentMessages.some((m) => m.type === "start_call")).toBe(false);
+
+    // Finish TTS playback -> local energy listen window starts (still no start_call!).
+    h.bufferSource?.onended?.();
+    await Bun.sleep(5);
+    expect(h.state.briefSpeaking).toBe(false);
+    expect(h.state.briefListening).toBe(true);
+    expect(h.micRequests).toBe(1);
+    h.resolveMic();
+    await Bun.sleep(5);
+
+    // Silent frame during local listen must NOT send audio or start Live.
+    const pcm = new Int16Array([0, 0, 0, 0]).buffer;
+    h.workletNode?.port.onmessage?.({ data: { pcm, rms: 0.001 } });
+    expect(h.sentMessages.some((m) => m.type === "audio")).toBe(false);
+    expect(h.sentMessages.some((m) => m.type === "start_call")).toBe(false);
+
+    // After listen window expires with silence -> mic closes and stays in standby.
+    await Bun.sleep(55);
+    expect(h.state.briefListening).toBe(false);
+    expect(h.state.callPhase).toBe("standby");
+    expect(h.tracksStopped).toBe(1);
+    expect(h.sentMessages.some((m) => m.type === "start_call")).toBe(false);
+  });
+
+  test("local speech detection during post-TTS listen window promotes seamlessly to Live reusing open mic", async () => {
+    const h = createBrowserHarness();
+    h.state.callPhase = "standby";
+    h.state.voiceMode = "standby";
+
+    h.receive({
+      type: "speak_brief",
+      brief: { paneId: "t2", label: "whistle Claude", status: "blocked", spoken: "需要确认部署" },
+      spokenText: "需要确认部署",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 500,
+    });
+    await Bun.sleep(5);
+    h.bufferSource?.onended?.();
+    await Bun.sleep(5);
+    h.resolveMic();
+    await Bun.sleep(5);
+
+    expect(h.state.briefListening).toBe(true);
+    expect(h.micRequests).toBe(1);
+
+    // Two frames above RMS_THRESHOLD trigger local speech wakeup -> start_call sent, mic reused!
+    const pcm = new Int16Array([1000, 1000, 1000, 1000]).buffer;
+    h.workletNode?.port.onmessage?.({ data: { pcm, rms: 0.015 } });
+    expect(h.sentMessages.some((m) => m.type === "start_call")).toBe(false);
+    h.workletNode?.port.onmessage?.({ data: { pcm, rms: 0.015 } });
+
+    expect(h.state.briefListening).toBe(false);
+    expect(h.state.callPhase).toBe("connecting");
+    expect(h.micRequests).toBe(1);
+    expect(h.tracksStopped).toBe(0);
+    expect(h.sentMessages).toContainEqual({
+      type: "start_call",
+      pace: "brisk",
+      trigger: "voice_followup",
+    });
+  });
+
+  test("remote toggle during TTS playback stops TTS and opens Live", async () => {
+    const h = createBrowserHarness();
+    h.state.callPhase = "standby";
+    h.state.voiceMode = "standby";
+
+    h.receive({
+      type: "speak_brief",
+      brief: { paneId: "t1", label: "whistle Claude", status: "done", spoken: "完成" },
+      spokenText: "完成",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 5000,
+    });
+    await Bun.sleep(5);
+    const src = h.bufferSource;
+    expect(h.state.briefSpeaking).toBe(true);
+
+    h.receive({ type: "remote_command", action: "toggle" });
+    await Bun.sleep(5);
+    expect(src?.stopped).toBe(true);
+    expect(h.state.briefSpeaking).toBe(false);
+    expect(h.state.callPhase).toBe("connecting");
+    h.resolveMic();
+    await Bun.sleep(5);
+    expect(h.sentMessages).toContainEqual({
+      type: "start_call",
+      pace: "brisk",
+      trigger: "manual",
+    });
+  });
+
+  test("falls back to browser speechSynthesis when speak_brief audio is null", async () => {
+    const h = createBrowserHarness();
+    h.state.callPhase = "standby";
+    h.state.voiceMode = "standby";
+
+    h.receive({
+      type: "speak_brief",
+      brief: { paneId: "t3", label: "api Codex", status: "done", spoken: "编译完成" },
+      spokenText: "编译完成",
+      audio: null,
+      listenWindowMs: 40,
+    });
+    await Bun.sleep(5);
+
+    expect(h.spokenUtterances.length).toBe(1);
+    expect(h.spokenUtterances[0]?.text).toBe("编译完成");
+    expect(h.micRequests).toBe(0);
+
+    h.spokenUtterances[0]?.onend?.();
+    await Bun.sleep(5);
+    expect(h.state.briefSpeaking).toBe(false);
+    expect(h.state.briefListening).toBe(true);
+    expect(h.micRequests).toBe(1);
+
+    h.resolveMic();
+    await Bun.sleep(55);
+    expect(h.state.briefListening).toBe(false);
+    expect(h.tracksStopped).toBe(1);
   });
 });

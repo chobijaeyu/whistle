@@ -13,6 +13,12 @@ import {
   type UsageSnapshot,
 } from "./live.ts";
 import { summarizeAgentOutput, type AgentBrief } from "./summarizer.ts";
+import {
+  computeListenWindowMs,
+  synthesizeBriefSpeech,
+  type TtsAudio,
+  type TtsSynthesizer,
+} from "./tts.ts";
 
 /**
  * Per-pane in-flight lock + cooldown gate to prevent duplicate summaries/briefings
@@ -104,6 +110,7 @@ export interface LiveBridgeLike {
   sendText(text: string): void;
   announceBrief(brief: AgentBrief): boolean;
   announceBriefs(briefs: AgentBrief[]): boolean;
+  seedBriefContext(briefs: AgentBrief[]): boolean;
   setPace(pace: SpeechPace): void;
   updateRoster(agents: HerdrAgent[]): void;
 }
@@ -128,6 +135,7 @@ export interface ClientSocketData {
   sleepPending: boolean;
   sleepTimer: ReturnType<typeof setTimeout> | null;
   activeToolCount: number;
+  recentSpokenBriefs: AgentBrief[];
 }
 
 export interface VoiceClient {
@@ -151,6 +159,7 @@ export function createClientSocketData(pace: SpeechPace, lastActiveSeq = 0): Cli
     sleepPending: false,
     sleepTimer: null,
     activeToolCount: 0,
+    recentSpokenBriefs: [],
   };
 }
 
@@ -263,6 +272,13 @@ export type ServerMessage =
   | { type: "pending_briefs"; count: number }
   | { type: "brief"; brief: AgentBrief }
   | {
+      type: "speak_brief";
+      brief: AgentBrief;
+      spokenText: string;
+      audio: TtsAudio | null;
+      listenWindowMs: number;
+    }
+  | {
       type: "voice_state";
       state: VoiceMode;
       cooldownEndsAt?: number | null;
@@ -276,6 +292,7 @@ interface PublicConfig {
   runtime: "herdr-core" | "herdr";
   liveModel: string;
   summaryModel: string;
+  ttsModel: string;
   speechPace: SpeechPace;
   cooldownSec: number;
   language: string;
@@ -285,7 +302,7 @@ interface PublicConfig {
 export type ClientMessage =
   | { type: "arm_standby"; pace?: string }
   | { type: "disarm" }
-  | { type: "start_call"; pace?: string }
+  | { type: "start_call"; pace?: string; trigger?: "manual" | "voice_followup" }
   | { type: "enter_standby"; reason?: string }
   | { type: "stop_call" }
   | { type: "set_pace"; pace: string }
@@ -298,15 +315,22 @@ export interface VoiceCoordinatorOptions {
   cooldownSec: number;
   pendingBriefs: PendingBriefQueue;
   createBridge: BridgeFactory | null;
+  synthesizeSpeech?: TtsSynthesizer | null;
+  now?: () => number;
   sleepTimeoutMs?: number;
   sleepGraceMs?: number;
 }
+
+const RECENT_BRIEF_CONTEXT_TTL_MS = 10 * 60 * 1000;
+const MAX_RECENT_SPOKEN_BRIEFS = 5;
 
 export class VoiceCoordinator {
   readonly clients = new Set<VoiceClient>();
   private readonly cooldownSec: number;
   private readonly pendingBriefs: PendingBriefQueue;
   private readonly createBridge: BridgeFactory | null;
+  private readonly synthesizeSpeech: TtsSynthesizer | null;
+  private readonly now: () => number;
   private readonly sleepTimeoutMs: number;
   private readonly sleepGraceMs: number;
   private readonly archivedUsage: UsageSnapshot = emptyUsage();
@@ -316,6 +340,8 @@ export class VoiceCoordinator {
     this.cooldownSec = options.cooldownSec;
     this.pendingBriefs = options.pendingBriefs;
     this.createBridge = options.createBridge;
+    this.synthesizeSpeech = options.synthesizeSpeech ?? null;
+    this.now = options.now ?? Date.now;
     this.sleepTimeoutMs = options.sleepTimeoutMs ?? 3500;
     this.sleepGraceMs = options.sleepGraceMs ?? 900;
   }
@@ -433,6 +459,75 @@ export class VoiceCoordinator {
     }, cooldownMs);
   }
 
+  private recordRecentSpokenBrief(ws: VoiceClient, brief: AgentBrief): void {
+    const idx = ws.data.recentSpokenBriefs.findIndex((b) => b.paneId === brief.paneId);
+    if (idx !== -1) ws.data.recentSpokenBriefs.splice(idx, 1);
+    ws.data.recentSpokenBriefs.push(brief);
+    while (ws.data.recentSpokenBriefs.length > MAX_RECENT_SPOKEN_BRIEFS) {
+      ws.data.recentSpokenBriefs.shift();
+    }
+  }
+
+  private seedRecentBriefContext(ws: VoiceClient, bridge: LiveBridgeLike): void {
+    if (!bridge.isOpen() || ws.data.recentSpokenBriefs.length === 0) return;
+    const cutoff = this.now() - RECENT_BRIEF_CONTEXT_TTL_MS;
+    const fresh = ws.data.recentSpokenBriefs.filter((b) => b.timestamp >= cutoff);
+    if (fresh.length === 0) {
+      ws.data.recentSpokenBriefs = [];
+      return;
+    }
+    try {
+      if (bridge.seedBriefContext(fresh)) {
+        ws.data.recentSpokenBriefs = [];
+      }
+    } catch {
+      // Keep context for retry if bridge failed mid-send.
+    }
+  }
+
+  async speakBriefsToClient(ws: VoiceClient, briefs: AgentBrief[], spokenTextOverride?: string): Promise<void> {
+    if (briefs.length === 0) return;
+    for (const brief of briefs) {
+      this.recordRecentSpokenBrief(ws, brief);
+    }
+    const spokenText = (spokenTextOverride ?? briefs.map((b) => b.spoken).join(" ")).trim();
+    const listenWindowMs = Math.max(...briefs.map((b) => computeListenWindowMs(b)));
+
+    let audio: TtsAudio | null = null;
+    if (this.synthesizeSpeech && spokenText) {
+      try {
+        audio = await this.synthesizeSpeech(spokenText);
+      } catch {
+        audio = null;
+      }
+    }
+
+    if (
+      !this.clients.has(ws) ||
+      ws.data.voiceMode !== "standby" ||
+      ws.data.connecting ||
+      Boolean(ws.data.bridge?.isOpen())
+    ) {
+      return;
+    }
+
+    this.send(ws, {
+      type: "speak_brief",
+      brief: briefs[briefs.length - 1]!,
+      spokenText,
+      audio,
+      listenWindowMs,
+    });
+  }
+
+  deliverPendingBriefsViaTts(ws: VoiceClient): void {
+    if (!this.clients.has(ws) || ws.data.voiceMode !== "standby") return;
+    const queued = this.pendingBriefs.drain();
+    if (queued.length === 0) return;
+    this.broadcastPendingCount();
+    void this.speakBriefsToClient(ws, queued);
+  }
+
   private flushPendingBriefs(ws: VoiceClient, bridge: LiveBridgeLike): void {
     if (!bridge.isOpen()) return;
     const queued = this.pendingBriefs.drain();
@@ -521,6 +616,7 @@ export class VoiceCoordinator {
     if (ws.data.bridge?.isOpen()) {
       ws.data.voiceMode = "active";
       this.send(ws, { type: "voice_state", state: "active", cooldownEndsAt: null, cooldownMs: null });
+      this.seedRecentBriefContext(ws, ws.data.bridge);
       this.flushPendingBriefs(ws, ws.data.bridge);
       return;
     }
@@ -561,6 +657,7 @@ export class VoiceCoordinator {
       ws.data.voiceMode = "active";
       this.send(ws, { type: "voice_state", state: "active", cooldownEndsAt: null, cooldownMs: null });
       this.send(ws, { type: "usage", usage: ws.data.usageTracker.snapshot() });
+      this.seedRecentBriefContext(ws, bridge);
       this.flushPendingBriefs(ws, bridge);
     } catch (err) {
       if (ws.data.liveGen !== gen || ws.data.bridge !== bridge) {
@@ -594,16 +691,15 @@ export class VoiceCoordinator {
       }
     }
 
+    if (target.kind === "standby") {
+      void this.speakBriefsToClient(target.client, [brief]);
+      return;
+    }
+
     this.pendingBriefs.enqueue(brief);
     this.broadcastPendingCount();
 
     if (target.kind === "connecting") {
-      return;
-    }
-
-    if (target.kind === "standby") {
-      this.send(target.client, { type: "wake_call", reason: "agent_brief", briefLabel: brief.label });
-      void this.openLiveForClient(target.client);
       return;
     }
 
@@ -660,6 +756,7 @@ export function startServer(config: WhistleConfig) {
     cooldownSec: config.cooldownSec,
     pendingBriefs,
     createBridge: ai ? (emit, options) => new LiveBridge(ai, config, herdr, emit, options) : null,
+    synthesizeSpeech: ai ? (text) => synthesizeBriefSpeech(ai, config, text) : null,
   });
   let lastHerdrError: string | undefined;
 
@@ -667,6 +764,7 @@ export function startServer(config: WhistleConfig) {
     runtime: herdr.kind,
     liveModel: config.liveModel,
     summaryModel: config.summaryModel,
+    ttsModel: config.ttsModel,
     speechPace: config.speechPace,
     cooldownSec: config.cooldownSec,
     language: config.language,
@@ -845,12 +943,8 @@ export function startServer(config: WhistleConfig) {
           hub.touch(ws);
           if (msg.pace) ws.data.pace = parseSpeechPace(msg.pace, ws.data.pace);
           ws.data.armed = true;
-          if (pendingBriefs.size() > 0) {
-            hub.send(ws, { type: "wake_call", reason: "agent_brief" });
-            await hub.openLiveForClient(ws);
-          } else {
-            hub.enterStandby(ws, "armed");
-          }
+          hub.enterStandby(ws, "armed");
+          hub.deliverPendingBriefsViaTts(ws);
           return;
         }
 

@@ -1168,6 +1168,7 @@
     const STATUS_ORDER = { blocked: 0, working: 1, done: 2 };
     const RMS_THRESHOLD = 0.012;
     const GATE_HANG_MS = 900;
+    const LOCAL_WAKE_CONSECUTIVE_FRAMES = 2;
 
     const $ = (id) => document.getElementById(id);
     const el = {
@@ -1219,8 +1220,12 @@
       hasApiKey: true,
       liveModel: "-",
       summaryModel: "-",
+      language: "zh-CN",
       callPhase: "idle", // "idle" | "standby" | "connecting" | "live"
       voiceMode: "idle", // server voice_state: "idle" | "standby" | "active" | "cooldown"
+      briefSpeaking: false,
+      briefListening: false,
+      briefListenDeadlinePerf: null,
       cooldownEndsAt: null,
       cooldownDeadlinePerf: null,
       pendingBriefs: 0,
@@ -1255,6 +1260,11 @@
     let activeSources = [];
     let lastLoudAt = 0;
     let callAttemptId = 0;
+    let briefTtsToken = 0;
+    let briefListenTimer = null;
+    let briefListenTicker = null;
+    let briefListenLoudFrames = 0;
+    let briefAudioSource = null;
 
     let lastAssistantBody = null;
     let lastUserBody = null;
@@ -1299,7 +1309,14 @@
       if (!state.wsConnected) return { key: "disconnected", label: "Reconnecting...", dot: "err pulse" };
       if (!state.hasApiKey) return { key: "no_key", label: "API Key Missing", dot: "err" };
       if (state.callPhase === "connecting") return { key: "connecting", label: "Connecting...", dot: "warn pulse" };
-      if (state.callPhase === "standby") return { key: "standby", label: "Standby ($0)", dot: "ok" };
+      if (state.callPhase === "standby") {
+        if (state.briefSpeaking) return { key: "brief_speaking", label: "Briefing (TTS)", dot: "accent pulse" };
+        if (state.briefListening && state.briefListenDeadlinePerf) {
+          const left = Math.max(0, Math.ceil((state.briefListenDeadlinePerf - performance.now()) / 1000));
+          return { key: "brief_listen", label: `Reply? · ${left}s`, dot: "ok pulse" };
+        }
+        return { key: "standby", label: "Standby ($0)", dot: "ok" };
+      }
       if (state.callPhase === "idle") return { key: "idle", label: "Idle", dot: "" };
       if (state.muted) return { key: "muted", label: "Muted", dot: "err" };
       if (state.aiSpeaking) return { key: "ai_speaking", label: "AI Speaking", dot: "accent pulse" };
@@ -1684,7 +1701,7 @@
       const binary = atob(b64);
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-      return new Int16Array(bytes.buffer);
+      return new Int16Array(bytes.buffer, 0, Math.floor(bytes.byteLength / 2));
     }
 
     function ensurePlayCtx() {
@@ -1744,7 +1761,179 @@
       };
     }
 
-    async function startMic(attemptId) {
+    function parseSampleRate(mimeType) {
+      const m = typeof mimeType === "string" ? /rate=(\d+)/i.exec(mimeType) : null;
+      const parsed = m ? Number(m[1]) : 24000;
+      return Number.isFinite(parsed) && parsed >= 8000 ? parsed : 24000;
+    }
+
+    function isPcmMime(mimeType) {
+      return !mimeType || /pcm|l16/i.test(mimeType);
+    }
+
+    function base64ToArrayBuffer(b64) {
+      const binary = atob(b64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      return bytes.buffer;
+    }
+
+    function stopBriefTts() {
+      briefTtsToken += 1;
+      if (briefAudioSource) {
+        const src = briefAudioSource;
+        briefAudioSource = null;
+        try { src.onended = null; src.stop(); } catch {}
+      }
+      if (typeof speechSynthesis !== "undefined" && typeof speechSynthesis.cancel === "function") {
+        try { speechSynthesis.cancel(); } catch {}
+      }
+      if (state.briefSpeaking) {
+        state.briefSpeaking = false;
+      }
+    }
+
+    function stopBriefListen(closeMic = true) {
+      if (briefListenTimer) { clearTimeout(briefListenTimer); briefListenTimer = null; }
+      if (briefListenTicker) { clearInterval(briefListenTicker); briefListenTicker = null; }
+      briefListenLoudFrames = 0;
+      state.briefListening = false;
+      state.briefListenDeadlinePerf = null;
+      if (closeMic) stopMic();
+    }
+
+    function speakWithSpeechSynthesis(text, token, onDone) {
+      if (typeof speechSynthesis === "undefined" || typeof SpeechSynthesisUtterance === "undefined" || !text) {
+        onDone();
+        return;
+      }
+      try {
+        speechSynthesis.cancel();
+        const utt = new SpeechSynthesisUtterance(text);
+        utt.lang = state.language || "zh-CN";
+        utt.rate = state.playbackRate || 1.0;
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (token === briefTtsToken) onDone();
+        };
+        utt.onend = finish;
+        utt.onerror = finish;
+        speechSynthesis.speak(utt);
+      } catch {
+        onDone();
+      }
+    }
+
+    async function playBriefAudio(audio, fallbackText, token, onDone) {
+      if (!audio || !audio.data) {
+        speakWithSpeechSynthesis(fallbackText, token, onDone);
+        return;
+      }
+      try {
+        const ctx = ensurePlayCtx();
+        if (ctx.state === "suspended") void ctx.resume();
+        let audioBuffer;
+        if (isPcmMime(audio.mimeType)) {
+          const pcm = base64ToInt16(audio.data);
+          const float32 = new Float32Array(pcm.length);
+          for (let i = 0; i < pcm.length; i++) float32[i] = pcm[i] / 32768;
+          audioBuffer = ctx.createBuffer(1, float32.length, parseSampleRate(audio.mimeType));
+          audioBuffer.copyToChannel(float32, 0);
+        } else {
+          const rawBuf = base64ToArrayBuffer(audio.data);
+          audioBuffer = await ctx.decodeAudioData(rawBuf);
+        }
+        if (token !== briefTtsToken) return;
+        const src = ctx.createBufferSource();
+        src.buffer = audioBuffer;
+        src.playbackRate.value = state.playbackRate;
+        src.connect(playAnalyser);
+        briefAudioSource = src;
+        src.onended = () => {
+          if (briefAudioSource === src) briefAudioSource = null;
+          if (token === briefTtsToken) onDone();
+        };
+        src.start(ctx.currentTime + 0.01);
+      } catch {
+        if (token === briefTtsToken) {
+          speakWithSpeechSynthesis(fallbackText, token, onDone);
+        }
+      }
+    }
+
+    async function startBriefListenWindow(token, durationMs) {
+      if (!durationMs || durationMs <= 0) return;
+      if (token !== briefTtsToken || state.callPhase !== "standby") return;
+
+      stopBriefListen(true);
+      state.briefListening = true;
+      state.briefListenDeadlinePerf = performance.now() + durationMs;
+      briefListenLoudFrames = 0;
+      renderChrome();
+
+      briefListenTimer = setTimeout(() => {
+        if (token !== briefTtsToken) return;
+        stopBriefListen(true);
+        renderChrome();
+      }, durationMs);
+
+      briefListenTicker = setInterval(() => {
+        if (!state.briefListening || token !== briefTtsToken) {
+          if (briefListenTicker) { clearInterval(briefListenTicker); briefListenTicker = null; }
+          return;
+        }
+        renderChrome();
+      }, 500);
+
+      try {
+        const ready = await startMic(() => token === briefTtsToken && state.briefListening && state.callPhase === "standby");
+        if (!ready && token === briefTtsToken && state.briefListening) {
+          stopBriefListen(true);
+          renderChrome();
+        }
+      } catch {
+        // Mic unavailable or permission denied: stay quietly in standby; user can still use shortcut/Talk.
+        if (token === briefTtsToken) {
+          stopBriefListen(true);
+          renderChrome();
+        }
+      }
+    }
+
+    function promoteListenToLive(trigger = "voice_followup") {
+      if (state.callPhase !== "standby") return;
+      stopBriefTts();
+      stopBriefListen(false);
+      callAttemptId += 1;
+      state.callPhase = "connecting";
+      hideWelcome();
+      renderChrome();
+      wsSend({ type: "start_call", pace: state.speechPace, trigger });
+    }
+
+    function handleSpeakBrief(msg) {
+      if (state.callPhase !== "standby") return;
+      stopBriefListen(true);
+      stopBriefTts();
+      const token = ++briefTtsToken;
+      state.briefSpeaking = true;
+      hideWelcome();
+      renderChrome();
+
+      const spokenText = msg.spokenText || msg.brief?.spoken || msg.brief?.headline || "";
+      const listenWindowMs = typeof msg.listenWindowMs === "number" ? msg.listenWindowMs : 5000;
+
+      void playBriefAudio(msg.audio || null, spokenText, token, () => {
+        if (token !== briefTtsToken || state.callPhase !== "standby") return;
+        state.briefSpeaking = false;
+        renderChrome();
+        void startBriefListenWindow(token, listenWindowMs);
+      });
+    }
+
+    async function startMic(isStillValid) {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
@@ -1753,7 +1942,7 @@
           autoGainControl: true,
         },
       });
-      if (attemptId !== callAttemptId) {
+      if (!isStillValid()) {
         stream.getTracks().forEach((t) => t.stop());
         return false;
       }
@@ -1803,7 +1992,7 @@
       }
       URL.revokeObjectURL(blobUrl);
 
-      if (attemptId !== callAttemptId) {
+      if (!isStillValid()) {
         void ctx.close();
         stream.getTracks().forEach((t) => t.stop());
         return false;
@@ -1814,6 +2003,18 @@
         const { pcm, rms } = data;
         const normalized = Math.min(1, rms * 8.5);
         state.userLevel = state.muted ? 0 : state.userLevel * 0.45 + normalized * 0.55;
+
+        if (state.briefListening && state.callPhase === "standby") {
+          if (rms >= RMS_THRESHOLD) {
+            briefListenLoudFrames += 1;
+            if (briefListenLoudFrames >= LOCAL_WAKE_CONSECUTIVE_FRAMES || rms >= RMS_THRESHOLD * 2) {
+              promoteListenToLive("voice_followup");
+            }
+          } else {
+            briefListenLoudFrames = 0;
+          }
+          return;
+        }
 
         if (state.callPhase !== "live" || state.muted || !ws || ws.readyState !== WebSocket.OPEN) return;
 
@@ -1864,7 +2065,7 @@
       waveCtx.clearRect(0, 0, w, h);
 
       let aiLevel = 0;
-      if (state.aiSpeaking && playAnalyser && playTimeDomain) {
+      if ((state.aiSpeaking || state.briefSpeaking) && playAnalyser && playTimeDomain) {
         playAnalyser.getByteTimeDomainData(playTimeDomain);
         let sum = 0;
         for (let i = 0; i < playTimeDomain.length; i++) {
@@ -1876,8 +2077,8 @@
 
       const vs = getVoiceState().key;
       let color = "rgba(139, 149, 165, 0.35)";
-      if (vs === "ai_speaking") color = "#38bdf8";
-      else if (vs === "user_speaking" || vs === "listening") color = "#34d399";
+      if (vs === "ai_speaking" || vs === "brief_speaking") color = "#38bdf8";
+      else if (vs === "user_speaking" || vs === "listening" || vs === "brief_listen") color = "#34d399";
       else if (vs === "thinking" || vs === "connecting") color = "#f59e0b";
       else if (vs === "muted") color = "rgba(244, 63, 94, 0.45)";
 
@@ -1893,13 +2094,13 @@
         const envelope = 1 - distFromCenter * 0.55;
         let target = 0.12;
 
-        if (vs === "ai_speaking") {
+        if (vs === "ai_speaking" || vs === "brief_speaking") {
           const ripple = 0.5 + 0.5 * Math.sin(t * 2.2 + i * 0.65);
           target = Math.max(0.18, (0.28 + aiLevel * 0.72) * envelope * (0.55 + ripple * 0.45));
-        } else if (vs === "user_speaking" || (vs === "listening" && state.userLevel > 0.04)) {
+        } else if (vs === "user_speaking" || ((vs === "listening" || vs === "brief_listen") && state.userLevel > 0.04)) {
           const ripple = 0.5 + 0.5 * Math.sin(t * 2.6 + i * 0.8);
           target = Math.max(0.16, (0.18 + state.userLevel * 0.85) * envelope * (0.6 + ripple * 0.4));
-        } else if (vs === "listening") {
+        } else if (vs === "listening" || vs === "brief_listen") {
           target = 0.16 + 0.08 * Math.sin(t + i * 0.45) * envelope;
         } else if (vs === "thinking" || vs === "connecting") {
           target = 0.16 + 0.32 * (0.5 + 0.5 * Math.sin(t * 2.4 - i * 0.45)) * envelope;
@@ -1953,6 +2154,12 @@
     async function startActiveCall(sendStartMessage = true) {
       if (!state.wsConnected || !state.hasApiKey) return;
       if (state.callPhase === "live" || state.callPhase === "connecting") return;
+      if (sendStartMessage && state.briefListening && micStream && workletNode) {
+        promoteListenToLive("manual");
+        return;
+      }
+      stopBriefTts();
+      stopBriefListen(true);
       const wasStandby = state.callPhase === "standby" || state.voiceMode === "standby";
       const attemptId = ++callAttemptId;
       state.callPhase = "connecting";
@@ -1961,10 +2168,10 @@
         const ctx = ensurePlayCtx();
         await ctx.resume();
         if (attemptId !== callAttemptId) return;
-        const micReady = await startMic(attemptId);
+        const micReady = await startMic(() => attemptId === callAttemptId);
         if (!micReady || attemptId !== callAttemptId) return;
         if (sendStartMessage) {
-          wsSend({ type: "start_call", pace: state.speechPace });
+          wsSend({ type: "start_call", pace: state.speechPace, trigger: "manual" });
         }
       } catch (err) {
         if (attemptId !== callAttemptId) return;
@@ -1980,6 +2187,8 @@
 
     function enterStandbyLocally(notifyServer = true, reason = undefined) {
       callAttemptId += 1;
+      stopBriefTts();
+      stopBriefListen(false);
       stopCooldownTicker();
       state.callPhase = "standby";
       state.voiceMode = "standby";
@@ -1997,6 +2206,8 @@
 
     function disarmLocally(notifyServer = true) {
       callAttemptId += 1;
+      stopBriefTts();
+      stopBriefListen(false);
       stopCooldownTicker();
       state.callPhase = "idle";
       state.voiceMode = "idle";
@@ -2069,6 +2280,7 @@
           state.runtime = msg.config?.runtime || "herdr";
           state.liveModel = msg.config?.liveModel || "-";
           state.summaryModel = msg.config?.summaryModel || "-";
+          state.language = msg.config?.language || "zh-CN";
           state.hasApiKey = Boolean(msg.config?.hasApiKey);
           state.agents = msg.agents || [];
           state.busyPanes = new Set(msg.busyPanes || []);
@@ -2099,6 +2311,8 @@
             syncCooldownTicker();
             renderChrome();
           }
+        } else if (msg.type === "speak_brief") {
+          handleSpeakBrief(msg);
         } else if (msg.type === "wake_call") {
           playWakeChime();
           hideWelcome();
@@ -2109,6 +2323,10 @@
           } else if (msg.action === "stop") {
             if (state.callPhase === "live" || state.callPhase === "connecting") {
               enterStandbyLocally(true);
+            } else if (state.briefSpeaking || state.briefListening) {
+              stopBriefTts();
+              stopBriefListen(true);
+              renderChrome();
             }
           } else if (msg.action === "toggle") {
             void toggleCall();

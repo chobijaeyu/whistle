@@ -14,7 +14,7 @@ import {
 } from "./server.ts";
 import type { AgentBrief } from "./summarizer.ts";
 
-function makeBrief(paneId: string, spoken: string): AgentBrief {
+function makeBrief(paneId: string, spoken: string, overrides: Partial<AgentBrief> = {}): AgentBrief {
   return {
     paneId,
     label: `agent (${paneId})`,
@@ -24,6 +24,7 @@ function makeBrief(paneId: string, spoken: string): AgentBrief {
     decision: null,
     model: "gemini-4-hydrogen",
     timestamp: Date.now(),
+    ...overrides,
   };
 }
 
@@ -47,6 +48,7 @@ interface MockBridgeRecord {
   emit: (ev: LiveOutboundEvent) => void;
   options: LiveBridgeOptions;
   announced: AgentBrief[][];
+  seededContexts: AgentBrief[][];
   open: boolean;
   closed: boolean;
 }
@@ -61,6 +63,7 @@ function createControllableBridgeFactory(
       emit,
       options,
       announced: [],
+      seededContexts: [],
       open: false,
       closed: false,
       bridge: {
@@ -89,6 +92,11 @@ function createControllableBridgeFactory(
         announceBriefs: (bs) => {
           if (!rec.open || rec.closed || bs.length === 0) return false;
           rec.announced.push(bs);
+          return true;
+        },
+        seedBriefContext: (bs) => {
+          if (!rec.open || rec.closed || bs.length === 0) return false;
+          rec.seededContexts.push(bs);
           return true;
         },
         setPace: () => {},
@@ -150,11 +158,20 @@ describe("PendingBriefQueue", () => {
   });
 });
 
-describe("VoiceCoordinator multi-tab targeting, re-queueing, and session ownership", () => {
-  test("wakes only the single most recently active standby client when multiple tabs are armed", async () => {
+describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session ownership", () => {
+  test("delivers standby briefs via TTS to only the most recently active tab without opening Live", async () => {
     const queue = new PendingBriefQueue(10);
     const { factory, created } = createControllableBridgeFactory();
-    const hub = new VoiceCoordinator({ cooldownSec: 25, pendingBriefs: queue, createBridge: factory });
+    const ttsCalls: string[] = [];
+    const hub = new VoiceCoordinator({
+      cooldownSec: 25,
+      pendingBriefs: queue,
+      createBridge: factory,
+      synthesizeSpeech: async (text) => {
+        ttsCalls.push(text);
+        return { data: "PCM_BASE64", mimeType: "audio/pcm;rate=24000" };
+      },
+    });
 
     const tabA = makeClient();
     const tabB = makeClient();
@@ -165,21 +182,72 @@ describe("VoiceCoordinator multi-tab targeting, re-queueing, and session ownersh
     tabA.data.voiceMode = "standby";
     tabB.data.armed = true;
     tabB.data.voiceMode = "standby";
-    // Make tabA the most recently active tab.
     hub.touch(tabA);
 
     const brief = makeBrief("t1", "build finished");
     hub.deliverBrief(brief);
     await Bun.sleep(10);
 
-    // Both receive text brief card, but ONLY tabA is woken and only 1 Live bridge is created.
+    // Both receive text brief card, ONLY tabA receives speak_brief, and NO Live bridge is created.
     expect(tabA.messages.some((m) => m.type === "brief")).toBe(true);
     expect(tabB.messages.some((m) => m.type === "brief")).toBe(true);
-    expect(tabA.messages.some((m) => m.type === "wake_call")).toBe(true);
-    expect(tabB.messages.some((m) => m.type === "wake_call")).toBe(false);
+    expect(tabA.messages.some((m) => m.type === "wake_call")).toBe(false);
+    expect(tabB.messages.some((m) => m.type === "speak_brief")).toBe(false);
+    expect(created.length).toBe(0);
+    expect(ttsCalls).toEqual(["build finished"]);
+
+    const speakMsg = tabA.messages.find((m) => m.type === "speak_brief");
+    expect(speakMsg).toEqual({
+      type: "speak_brief",
+      brief,
+      spokenText: "build finished",
+      audio: { data: "PCM_BASE64", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 5000,
+    });
+
+    // Blocked / needs-decision briefs use an 8s listen window.
+    const blockedBrief = makeBrief("t2", "waiting for approval", { status: "blocked", decision: "Approve rm?" });
+    hub.deliverBrief(blockedBrief);
+    await Bun.sleep(10);
+    const speakMsgs = tabA.messages.filter((m) => m.type === "speak_brief");
+    expect(speakMsgs.length).toBe(2);
+    expect(speakMsgs[1]?.type === "speak_brief" ? speakMsgs[1].listenWindowMs : null).toBe(8000);
+
+    // When user subsequently opens Live, the recently spoken briefs are injected as silent context.
+    await hub.openLiveForClient(tabA);
     expect(created.length).toBe(1);
-    expect(created[0]!.announced).toEqual([[brief]]);
+    expect(created[0]!.seededContexts).toEqual([[brief, blockedBrief]]);
+    expect(created[0]!.announced).toEqual([]);
+  });
+
+  test("delivers queued pending briefs via TTS on arm_standby without opening Live", async () => {
+    const queue = new PendingBriefQueue(10);
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({
+      cooldownSec: 25,
+      pendingBriefs: queue,
+      createBridge: factory,
+      synthesizeSpeech: async () => ({ data: "TTS_DATA", mimeType: "audio/pcm;rate=24000" }),
+    });
+
+    const b1 = makeBrief("t1", "first done");
+    const b2 = makeBrief("t2", "needs approval", { status: "blocked" });
+    hub.deliverBrief(b1);
+    hub.deliverBrief(b2);
+    expect(queue.size()).toBe(2);
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    tab.data.armed = true;
+    hub.enterStandby(tab, "armed");
+    hub.deliverPendingBriefsViaTts(tab);
+    await Bun.sleep(10);
+
+    expect(created.length).toBe(0);
     expect(queue.size()).toBe(0);
+    const speakMsg = tab.messages.find((m) => m.type === "speak_brief");
+    expect(speakMsg && speakMsg.type === "speak_brief" ? speakMsg.listenWindowMs : null).toBe(8000);
+    expect(speakMsg && speakMsg.type === "speak_brief" ? speakMsg.spokenText : "").toBe("first done needs approval");
   });
 
   test("announces brief to only the most recently active open client when multiple tabs are live", async () => {
@@ -202,7 +270,7 @@ describe("VoiceCoordinator multi-tab targeting, re-queueing, and session ownersh
     expect(created[1]!.announced).toEqual([]);
   });
 
-  test("drains briefs in chronological order in one batch when auto-wake connect succeeds", async () => {
+  test("drains briefs in chronological order in one batch when Live connect succeeds", async () => {
     const queue = new PendingBriefQueue(10);
     let resolveConnect!: () => void;
     const { factory, created } = createControllableBridgeFactory((rec) => {
@@ -217,36 +285,36 @@ describe("VoiceCoordinator multi-tab targeting, re-queueing, and session ownersh
 
     const tab = makeClient();
     hub.addClient(tab);
-    tab.data.armed = true;
-    tab.data.voiceMode = "standby";
+    const openPromise = hub.openLiveForClient(tab);
 
     const b1 = makeBrief("t1", "first");
     const b2 = makeBrief("t2", "second");
     hub.deliverBrief(b1);
     hub.deliverBrief(b2);
     resolveConnect();
-    await Bun.sleep(10);
+    await openPromise;
 
     expect(queue.size()).toBe(0);
     expect(created.length).toBe(1);
     expect(created[0]!.announced).toEqual([[b1, b2]]);
   });
 
-  test("keeps brief queued when auto-wake Live connect fails", async () => {
+  test("keeps brief queued when Live connect fails", async () => {
     const queue = new PendingBriefQueue(10);
     const { factory, created } = createControllableBridgeFactory(async () => {
       throw new Error("gemini unavailable");
     });
     const hub = new VoiceCoordinator({ cooldownSec: 25, pendingBriefs: queue, createBridge: factory });
 
+    const brief = makeBrief("t1", "tests passed");
+    hub.deliverBrief(brief);
+    expect(queue.size()).toBe(1);
+
     const tab = makeClient();
     hub.addClient(tab);
     tab.data.armed = true;
     tab.data.voiceMode = "standby";
-
-    const brief = makeBrief("t1", "tests passed");
-    hub.deliverBrief(brief);
-    await Bun.sleep(10);
+    await hub.openLiveForClient(tab);
 
     expect(created.length).toBe(1);
     expect(queue.size()).toBe(1);
@@ -270,8 +338,7 @@ describe("VoiceCoordinator multi-tab targeting, re-queueing, and session ownersh
 
     const tab = makeClient();
     hub.addClient(tab);
-    tab.data.armed = true;
-    tab.data.voiceMode = "standby";
+    const openPromise = hub.openLiveForClient(tab);
 
     const b1 = makeBrief("t1", "first");
     const b2 = makeBrief("t2", "second");
@@ -284,7 +351,7 @@ describe("VoiceCoordinator multi-tab targeting, re-queueing, and session ownersh
     tab.data.armed = false;
     hub.enterStandby(tab, "user_stopped");
     resolveConnect();
-    await Bun.sleep(10);
+    await openPromise;
 
     expect(String(tab.data.voiceMode)).toBe("idle");
     expect(tab.data.bridge).toBeNull();
