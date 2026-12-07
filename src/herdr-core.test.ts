@@ -433,4 +433,66 @@ describe("background-only turn completion detection (hc 0.1.23 + Claude Code)", 
       ["send", "t4w", "status?"],
     ]);
   });
+
+  test("H1: promptAgent refreshes roster before resolving by name, fails without using stale cache on refresh error, and sends directly for exact pane_id", async () => {
+    let lsCalls = 0;
+    let shouldFailLs = false;
+    let terminals: HcTerminalRow[] = [
+      { address: "t4n", agent: "claude-code", cwd: "/Users/yu/bravestudio/daily-work", state: "live", status: "done", turn: 1 },
+    ];
+    const sendCalls: string[][] = [];
+
+    const client = new HerdrCoreClient("hc", {
+      runHc: async (args) => {
+        if (args[0] === "ls") {
+          lsCalls += 1;
+          if (shouldFailLs) throw new Error("hc ls exited with code 1: daemon busy");
+          return JSON.stringify({ terminals });
+        }
+        if (args[0] === "send") {
+          sendCalls.push(args);
+          return "";
+        }
+        throw new Error(`unexpected args: ${args.join(" ")}`);
+      },
+    });
+
+    // Seed cache with only one daily-work Claude (t4n).
+    await client.listAgents();
+    expect(lsCalls).toBe(1);
+
+    // 1. Exact pane_id ("t4n") sends directly without refreshing first.
+    const directRes = await client.promptAgent("t4n", "ping");
+    expect(directRes?.pane_id).toBe("t4n");
+    expect(sendCalls).toEqual([["send", "t4n", "ping"]]);
+    // Only the post-send refresh ran (lsCalls incremented by 1, not 2).
+    expect(lsCalls).toBe(2);
+
+    // 2. A second daily-work Claude (t4w) appears in herdr; sending by name MUST refresh first and detect ambiguity.
+    terminals = [
+      ...terminals,
+      { address: "t4w", agent: "claude-code", cwd: "/Users/yu/bravestudio/daily-work", state: "live", status: "done", turn: 2 },
+    ];
+    let ambErr: unknown;
+    try {
+      await client.promptAgent("daily-work Claude", "run build");
+    } catch (e) {
+      ambErr = e;
+    }
+    expect(ambErr).toBeInstanceOf(AgentTargetError);
+    expect((ambErr as AgentTargetError).reason).toBe("ambiguous");
+    expect((ambErr as AgentTargetError).candidates.map((c) => c.pane_id)).toEqual(["t4n", "t4w"]);
+    expect(sendCalls.length).toBe(1);
+
+    // 3. If refresh fails when sending by name, MUST fail with refresh error and NOT fall back to stale cache.
+    terminals = [
+      { address: "t4v", agent: "claude-code", cwd: "/Users/yu/dev/personal-context-server", state: "live", status: "done", turn: 1 },
+    ];
+    await client.listAgents();
+    shouldFailLs = true;
+    await expect(client.promptAgent("personal-context-server Claude", "hi")).rejects.toThrow(
+      "daemon busy",
+    );
+    expect(sendCalls.length).toBe(1);
+  });
 });

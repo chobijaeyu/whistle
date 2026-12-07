@@ -404,22 +404,28 @@ export class HerdrClient implements AgentRuntime {
   }
 
   async promptAgent(target: string, text: string): Promise<HerdrAgent | null> {
-    let resolved = resolveAgentTarget(this.agents.values(), target);
-    if (resolved.kind !== "match") {
+    const trimmed = target.trim();
+    const exactCached = trimmed ? this.agents.get(trimmed) : undefined;
+    let targetAgent: HerdrAgent;
+    if (exactCached && isAgentTerminal(exactCached)) {
+      targetAgent = exactCached;
+    } else {
       try {
         await this.listAgents();
-      } catch {
-        // ignore refresh failure; check cache below
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`failed to refresh agent list: ${msg}`);
       }
-      resolved = resolveAgentTarget(this.agents.values(), target);
+      const resolved = resolveAgentTarget(this.agents.values(), trimmed);
+      if (resolved.kind === "not_found") {
+        throw new AgentTargetError("not_found", trimmed);
+      }
+      if (resolved.kind === "ambiguous") {
+        throw new AgentTargetError("ambiguous", trimmed, resolved.candidates);
+      }
+      targetAgent = resolved.agent;
     }
-    if (resolved.kind === "not_found") {
-      throw new AgentTargetError("not_found", target);
-    }
-    if (resolved.kind === "ambiguous") {
-      throw new AgentTargetError("ambiguous", target, resolved.candidates);
-    }
-    const paneId = resolved.agent.pane_id;
+    const paneId = targetAgent.pane_id;
     const res = await this.request<{ type: string; agent?: HerdrAgent }>("agent.prompt", {
       target: paneId,
       text,
@@ -428,7 +434,7 @@ export class HerdrClient implements AgentRuntime {
       this.agents.set(res.agent.pane_id, res.agent);
       return res.agent;
     }
-    return this.agents.get(paneId) ?? resolved.agent;
+    return this.agents.get(paneId) ?? targetAgent;
   }
 
   start(listeners: HerdrListeners): void {
