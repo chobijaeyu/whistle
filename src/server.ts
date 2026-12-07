@@ -2,7 +2,7 @@ import { GoogleGenAI } from "@google/genai";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { parseSpeechPace, type SpeechPace, type WhistleConfig } from "./config.ts";
-import type { HerdrAgent } from "./herdr.ts";
+import { filterAgentTerminals, isAgentTerminal, type AgentRuntime, type HerdrAgent } from "./herdr.ts";
 import { createRuntime } from "./herdr-core.ts";
 import { JsonlHistoryLogger, type HistoryWriter } from "./history.ts";
 import {
@@ -1065,14 +1065,14 @@ export class VoiceCoordinator {
   }
 }
 
-export function startServer(config: WhistleConfig) {
+export function createServerApp(config: WhistleConfig, deps?: { herdr?: AgentRuntime }) {
   const ai = config.geminiApiKey
     ? new GoogleGenAI({
         apiKey: config.geminiApiKey,
         httpOptions: { apiVersion: config.apiVersion },
       })
     : null;
-  const herdr = createRuntime(config);
+  const herdr = deps?.herdr ?? createRuntime(config);
   const briefGate = new BriefGate(3000);
   const pendingBriefs = new PendingBriefQueue(20);
   const history = config.historyDir
@@ -1107,7 +1107,7 @@ export function startServer(config: WhistleConfig) {
       type: "status",
       herdrConnected: herdr.isConnected(),
       herdrError: lastHerdrError,
-      agents: herdr.getCachedAgents(),
+      agents: filterAgentTerminals(herdr.getCachedAgents()),
       busyPanes: briefGate.busyPanes(),
       pendingBriefs: pendingBriefs.size(),
       config: publicConfig,
@@ -1146,8 +1146,9 @@ export function startServer(config: WhistleConfig) {
     },
     onAgentsChange: (agents) => {
       broadcastStatus();
+      const aiAgents = filterAgentTerminals(agents);
       for (const ws of hub.clients) {
-        ws.data.bridge?.updateRoster(agents);
+        ws.data.bridge?.updateRoster(aiAgents);
       }
     },
     onAgentReady: ({ agent, reason }) => {
@@ -1161,15 +1162,15 @@ export function startServer(config: WhistleConfig) {
 
   const indexPath = join(import.meta.dir, "..", "public", "index.html");
 
-  const server = Bun.serve<ClientSocketData>({
-    hostname: config.host,
-    port: config.port,
-    async fetch(req, srv) {
+  async function handleFetch(
+    req: Request,
+    srv?: { upgrade: (r: Request, opts: { data: ClientSocketData }) => boolean },
+  ): Promise<Response | undefined> {
       const url = new URL(req.url);
 
       if (url.pathname === "/ws") {
         if (
-          srv.upgrade(req, {
+          srv?.upgrade(req, {
             data: createClientSocketData(config.speechPace),
           })
         ) {
@@ -1183,7 +1184,7 @@ export function startServer(config: WhistleConfig) {
           ok: true,
           herdrConnected: herdr.isConnected(),
           herdrSocket: config.herdrSocket,
-          agents: herdr.getCachedAgents().length,
+          agents: filterAgentTerminals(herdr.getCachedAgents()).length,
           clients: hub.clients.size,
           pendingBriefs: pendingBriefs.size(),
           ...publicConfig,
@@ -1196,7 +1197,7 @@ export function startServer(config: WhistleConfig) {
 
       if (req.method === "GET" && url.pathname === "/api/agents") {
         try {
-          const agents = herdr.isConnected() ? await herdr.listAgents() : [];
+          const agents = herdr.isConnected() ? filterAgentTerminals(await herdr.listAgents()) : [];
           return Response.json({ connected: herdr.isConnected(), agents });
         } catch (err) {
           return Response.json({ connected: false, error: String(err), agents: [] }, { status: 503 });
@@ -1229,6 +1230,9 @@ export function startServer(config: WhistleConfig) {
         const paneId = decodeURIComponent(briefMatch[1] ?? "");
         const agent = herdr.getAgent(paneId);
         if (!agent) return Response.json({ error: `Agent not found: ${paneId}` }, { status: 404 });
+        if (!isAgentTerminal(agent)) {
+          return Response.json({ error: `Target is not an AI agent: ${paneId}` }, { status: 400 });
+        }
         try {
           const reason = agent.agent_status === "blocked" ? "blocked" : "done";
           const brief = await briefAndAnnounce(agent, reason);
@@ -1246,15 +1250,16 @@ export function startServer(config: WhistleConfig) {
       }
 
       return new Response("Not Found", { status: 404 });
-    },
-    websocket: {
-      open(ws) {
+  }
+
+  const websocket = {
+      open(ws: VoiceClient) {
         hub.addClient(ws);
         hub.send(ws, {
           type: "status",
           herdrConnected: herdr.isConnected(),
           herdrError: lastHerdrError,
-          agents: herdr.getCachedAgents(),
+          agents: filterAgentTerminals(herdr.getCachedAgents()),
           busyPanes: briefGate.busyPanes(),
           pendingBriefs: pendingBriefs.size(),
           config: publicConfig,
@@ -1262,7 +1267,7 @@ export function startServer(config: WhistleConfig) {
         hub.send(ws, { type: "voice_state", state: ws.data.voiceMode });
         hub.send(ws, { type: "usage", usage: ws.data.usageTracker.snapshot() });
       },
-      async message(ws, raw) {
+      async message(ws: VoiceClient, raw: string | Buffer) {
         let msg: ClientMessage;
         try {
           msg = JSON.parse(typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8")) as ClientMessage;
@@ -1335,6 +1340,10 @@ export function startServer(config: WhistleConfig) {
             hub.send(ws, { type: "error", message: `Agent not found: ${msg.paneId}` });
             return;
           }
+          if (!isAgentTerminal(agent)) {
+            hub.send(ws, { type: "error", message: `Target is not an AI agent: ${msg.paneId}` });
+            return;
+          }
           try {
             await briefAndAnnounce(agent, agent.agent_status === "blocked" ? "blocked" : "done");
           } catch (err) {
@@ -1342,20 +1351,39 @@ export function startServer(config: WhistleConfig) {
           }
         }
       },
-      close(ws) {
+      close(ws: VoiceClient) {
         hub.removeClient(ws);
       },
+  };
+
+  const stopApp = () => {
+    for (const ws of [...hub.clients]) {
+      hub.removeClient(ws);
+      if (typeof (ws as ServerWebSocket<ClientSocketData>).close === "function") {
+        (ws as ServerWebSocket<ClientSocketData>).close();
+      }
+    }
+    herdr.stop();
+  };
+
+  return { handleFetch, websocket, runtimeKind: herdr.kind, stop: stopApp };
+}
+
+export function startServer(config: WhistleConfig, deps?: { herdr?: AgentRuntime }) {
+  const app = createServerApp(config, deps);
+  const server = Bun.serve<ClientSocketData>({
+    hostname: config.host,
+    port: config.port,
+    fetch(req, srv) {
+      return app.handleFetch(req, srv);
     },
+    websocket: app.websocket,
   });
 
   const stop = () => {
-    for (const ws of [...hub.clients]) {
-      hub.removeClient(ws);
-      (ws as ServerWebSocket<ClientSocketData>).close();
-    }
-    herdr.stop();
+    app.stop();
     server.stop(true);
   };
 
-  return { server, runtimeKind: herdr.kind, stop };
+  return { server, runtimeKind: app.runtimeKind, stop };
 }

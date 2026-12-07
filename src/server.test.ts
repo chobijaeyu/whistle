@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { MediaModality } from "@google/genai";
+import { loadConfig } from "./config.ts";
+import { HerdrCoreClient } from "./herdr-core.ts";
 import type { HistoryEventPayload, HistoryWriter } from "./history.ts";
 import type { LiveBridgeOptions, LiveOutboundEvent } from "./live.ts";
 import {
@@ -8,6 +12,7 @@ import {
   VoiceCoordinator,
   createClientSocketData,
   detectActionCompletionClaim,
+  createServerApp,
   selectRemoteCommandTargets,
   type BridgeFactory,
   type LiveBridgeLike,
@@ -913,5 +918,61 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
 
     expect(entries.filter((e) => e.type === "warning").length).toBe(1);
     hub.removeClient(tab);
+  });
+
+  test("M1: /api/agents, /api/health, and manual brief filter out plain shells and reject non-agent brief requests", async () => {
+    const hcLsRaw = readFileSync(join(import.meta.dir, "fixtures", "hc-ls.json"), "utf8");
+    const runtime = new HerdrCoreClient("hc", {
+      runHc: async (args) => {
+        if (args[0] === "ls") return hcLsRaw;
+        if (args[0] === "get") {
+          return JSON.stringify({
+            address: args[1],
+            state: "live",
+            turn: 822,
+            status: { app: "claude-code", state: "working", msg: "Running task" },
+            records: {},
+          });
+        }
+        throw new Error(`unexpected hc args: ${args.join(" ")}`);
+      },
+    });
+    await runtime.listAgents();
+    const stubRuntime = Object.assign(Object.create(Object.getPrototypeOf(runtime)), runtime, {
+      isConnected: () => true,
+      start: () => {},
+      stop: () => {},
+    }) as HerdrCoreClient;
+
+    const cfg = loadConfig({ WHISTLE_HOST: "127.0.0.1", WHISTLE_HISTORY_DIR: "off" });
+    const app = createServerApp(cfg, { herdr: stubRuntime });
+    try {
+      const agentsRes = await app.handleFetch(new Request("http://localhost/api/agents"));
+      const agentsBody = (await agentsRes!.json()) as { connected: boolean; agents: Array<{ pane_id: string }> };
+      expect(agentsBody.agents.map((a) => a.pane_id)).toEqual(["t4n", "t4v", "t4w"]);
+
+      const healthRes = await app.handleFetch(new Request("http://localhost/api/health"));
+      const healthBody = (await healthRes!.json()) as { agents: number };
+      expect(healthBody.agents).toBe(3);
+
+      const briefShellRes = await app.handleFetch(new Request("http://localhost/api/agents/t2q/brief", { method: "POST" }));
+      expect(briefShellRes!.status).toBe(400);
+      const briefShellBody = (await briefShellRes!.json()) as { error: string };
+      expect(briefShellBody.error).toContain("not an AI agent");
+
+      // WebSocket initial status filters out shells, and manual brief_agent rejects zsh pane.
+      const tab = makeClient();
+      app.websocket.open(tab);
+      const statusMsg = tab.messages.find((m) => m.type === "status");
+      expect(statusMsg && statusMsg.type === "status" ? statusMsg.agents.map((a) => a.pane_id) : []).toEqual([
+        "t4n",
+        "t4v",
+        "t4w",
+      ]);
+      await app.websocket.message(tab, JSON.stringify({ type: "brief_agent", paneId: "t2q" }));
+      expect(tab.messages.some((m) => m.type === "error" && m.message.includes("not an AI agent"))).toBe(true);
+    } finally {
+      app.stop();
+    }
   });
 });
