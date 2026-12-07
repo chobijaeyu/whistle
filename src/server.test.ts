@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { MediaModality } from "@google/genai";
-import type { HistoryEventPayload } from "./history.ts";
+import type { HistoryEventPayload, HistoryWriter } from "./history.ts";
 import type { LiveBridgeOptions, LiveOutboundEvent } from "./live.ts";
 import {
   BriefGate,
   PendingBriefQueue,
   VoiceCoordinator,
   createClientSocketData,
+  detectActionCompletionClaim,
   selectRemoteCommandTargets,
   type BridgeFactory,
   type LiveBridgeLike,
@@ -722,6 +723,74 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
       text: "谢谢",
       source: "text",
     });
+
+    hub.removeClient(tab);
+  });
+
+  test("detectActionCompletionClaim flags sent/executed claims while ignoring negations and unrelated words", () => {
+    expect(detectActionCompletionClaim("我让它去执行了。")).not.toBeNull();
+    expect(detectActionCompletionClaim("已经发给 whistle Claude 了")).not.toBeNull();
+    expect(detectActionCompletionClaim("好的，发了")).not.toBeNull();
+    expect(detectActionCompletionClaim("I already sent the instruction.")).not.toBeNull();
+
+    expect(detectActionCompletionClaim("发送失败，没有发出去，找不到目标。")).toBeNull();
+    expect(detectActionCompletionClaim("Not sent because hc send exited with code 1.")).toBeNull();
+    expect(detectActionCompletionClaim("它刚开发了一个新接口。")).toBeNull();
+  });
+
+  test("writes history warning and notifies UI when assistant claims sent without successful send_to_agent", async () => {
+    const entries: HistoryEventPayload[] = [];
+    const history: HistoryWriter = { append: (entry) => entries.push(entry) };
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({
+      cooldownSec: 0,
+      pendingBriefs: new PendingBriefQueue(20),
+      createBridge: factory,
+      history,
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    await hub.openLiveForClient(tab);
+
+    // Turn 1: model hallucinates '我让它去执行了' without calling send_to_agent at all.
+    created[0]!.emit({ type: "transcript", role: "user", text: "让它跑一下测试" });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "好的，我让它去执行了。" });
+    created[0]!.emit({ type: "turn_complete" });
+
+    const warnings1 = entries.filter((e) => e.type === "warning");
+    expect(warnings1.length).toBe(1);
+    expect(warnings1[0]).toMatchObject({
+      type: "warning",
+      kind: "unverified_send_claim",
+    });
+    expect(tab.messages.some((m) => m.type === "warning" && m.kind === "unverified_send_claim")).toBe(true);
+
+    // Turn 2: send_to_agent fails with ok:false, yet model still claims '已发送'.
+    created[0]!.emit({ type: "transcript", role: "user", text: "再发一次" });
+    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t1", message: "run test" }, status: "running" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t1", message: "run test" },
+      status: "error",
+      summary: "hc send exited with code 1",
+      result: { ok: false, target: "t1", reason: "hc send exited with code 1", error: "hc send exited with code 1" },
+    });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "已发送给 t1。" });
+    created[0]!.emit({ type: "turn_complete" });
+
+    const warnings2 = entries.filter((e) => e.type === "warning");
+    expect(warnings2.length).toBe(2);
+    if (warnings2[1]?.type === "warning") {
+      expect(warnings2[1].message).toContain("hc send exited with code 1");
+    }
+
+    // Turn 3: model honestly reports failure -> must NOT emit warning.
+    created[0]!.emit({ type: "transcript", role: "user", text: "发给 t9" });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "发送失败，没有发出去，找不到 t9。" });
+    created[0]!.emit({ type: "turn_complete" });
+    expect(entries.filter((e) => e.type === "warning").length).toBe(2);
 
     hub.removeClient(tab);
   });

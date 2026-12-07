@@ -129,6 +129,26 @@ export type BridgeFactory = (
   options: LiveBridgeOptions,
 ) => LiveBridgeLike;
 
+export interface TurnSendAttempt {
+  target?: string;
+  ok: boolean;
+  reason?: string;
+}
+
+const NEGATED_ACTION_RE =
+  /(?:没有发|没发|还没发|未发送|发送失败|没能发|无法发送|发不出去|没有执行|没执行|未执行|执行失败|没有转达|未转达|\b(?:not|never|wasn't|was not|didn't|did not|couldn't|could not|unable to|failed to)\s+(?:send|sent|dispatch|dispatched|forward|forwarded|execute|executed)\b)/i;
+
+const ACTION_COMPLETION_CLAIM_RE =
+  /(?:已发送|已经发送|已经发给|已发给|发给了|发过去了|已经发过去了|发出去了|发给[^，。！？\n]{1,16}了|已经发了|(?<![开触引爆挥颁转研])发了|让[它他]去?执行了|让[它他]去做了|叫[它他]去?(?:做|执行)了|已执行|已经执行|已转达|已经转达|已下发|已经下发|\b(?:sent|dispatched|forwarded)\b)/i;
+
+export function detectActionCompletionClaim(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (NEGATED_ACTION_RE.test(trimmed)) return null;
+  const match = ACTION_COMPLETION_CLAIM_RE.exec(trimmed);
+  return match ? match[0] : null;
+}
+
 export interface ClientSocketData {
   bridge: LiveBridgeLike | null;
   connecting: boolean;
@@ -150,6 +170,9 @@ export interface ClientSocketData {
   speakTimeoutTimer: ReturnType<typeof setTimeout> | null;
   pendingUserTranscript: string;
   pendingAssistantTranscript: string;
+  turnAssistantTranscript: string;
+  turnSendToAgentSucceeded: boolean;
+  turnSendToAgentAttempts: TurnSendAttempt[];
 }
 
 export interface VoiceClient {
@@ -179,6 +202,9 @@ export function createClientSocketData(pace: SpeechPace, lastActiveSeq = 0): Cli
     speakTimeoutTimer: null,
     pendingUserTranscript: "",
     pendingAssistantTranscript: "",
+    turnAssistantTranscript: "",
+    turnSendToAgentSucceeded: false,
+    turnSendToAgentAttempts: [],
   };
 }
 
@@ -304,6 +330,7 @@ export type ServerMessage =
       listenWindowMs: number;
     }
   | { type: "brief_tts_idle"; speakId: number }
+  | { type: "warning"; kind: string; message: string }
   | {
       type: "voice_state";
       state: VoiceMode;
@@ -392,8 +419,47 @@ export class VoiceCoordinator {
     this.clients.add(ws);
   }
 
+  private resetTurnActionTracking(ws: VoiceClient): void {
+    ws.data.turnAssistantTranscript = "";
+    ws.data.turnSendToAgentSucceeded = false;
+    ws.data.turnSendToAgentAttempts = [];
+  }
+
+  private checkTurnActionConsistency(ws: VoiceClient): void {
+    const assistantText = ws.data.turnAssistantTranscript.trim();
+    const succeeded = ws.data.turnSendToAgentSucceeded;
+    const attempts = [...ws.data.turnSendToAgentAttempts];
+    this.resetTurnActionTracking(ws);
+
+    if (!assistantText || succeeded) return;
+    const matchedPhrase = detectActionCompletionClaim(assistantText);
+    if (!matchedPhrase) return;
+
+    const lastFailed = [...attempts].reverse().find((a) => !a.ok);
+    const message = lastFailed
+      ? `模型回复似乎表示已发送，但本轮 send_to_agent 调用失败（${lastFailed.reason ?? "未知原因"}），指令并未送达。`
+      : `模型回复似乎表示已发送，但本轮没有成功的 send_to_agent 调用，指令可能并未送达。`;
+
+    this.history?.append({
+      type: "warning",
+      kind: "unverified_send_claim",
+      message,
+      details: {
+        matchedPhrase,
+        assistantText,
+        sendAttempts: attempts,
+      },
+    });
+    this.send(ws, {
+      type: "warning",
+      kind: "unverified_send_claim",
+      message,
+    });
+  }
+
   removeClient(ws: VoiceClient): void {
     this.flushTranscripts(ws);
+    this.resetTurnActionTracking(ws);
     this.clearTimers(ws);
     ws.data.liveGen += 1;
     ws.data.connecting = false;
@@ -475,6 +541,7 @@ export class VoiceCoordinator {
 
   enterStandby(ws: VoiceClient, reason?: string): void {
     this.flushTranscripts(ws);
+    this.resetTurnActionTracking(ws);
     this.clearTimers(ws);
     ws.data.activeToolCount = 0;
     ws.data.connecting = false;
@@ -723,6 +790,18 @@ export class VoiceCoordinator {
         }
       } else {
         ws.data.activeToolCount = Math.max(0, ws.data.activeToolCount - 1);
+        if (event.name === "send_to_agent") {
+          const ok = event.status === "done" && event.result?.["ok"] === true;
+          if (ok) ws.data.turnSendToAgentSucceeded = true;
+          const target = typeof event.args["target"] === "string" ? event.args["target"] : undefined;
+          const reason =
+            typeof event.result?.["reason"] === "string"
+              ? event.result["reason"]
+              : event.status === "error"
+                ? event.summary
+                : undefined;
+          ws.data.turnSendToAgentAttempts.push({ target, ok, ...(reason ? { reason } : {}) });
+        }
         this.history?.append({
           type: "tool_call",
           name: event.name,
@@ -746,6 +825,7 @@ export class VoiceCoordinator {
         // Model is still performing background reasoning; keep session active.
       } else {
         this.flushTranscripts(ws);
+        this.checkTurnActionConsistency(ws);
         if (ws.data.sleepPending) {
           // Brief grace period so final audio chunks finish playing on the client.
           if (ws.data.sleepTimer) clearTimeout(ws.data.sleepTimer);
@@ -760,18 +840,24 @@ export class VoiceCoordinator {
       }
     } else if (event.type === "interrupted") {
       this.flushTranscripts(ws);
+      this.resetTurnActionTracking(ws);
       this.cancelIdleTimers(ws);
     } else if (event.type === "transcript") {
       if (event.role === "user") {
         this.flushTranscripts(ws, "assistant");
+        if (ws.data.turnAssistantTranscript || ws.data.turnSendToAgentAttempts.length > 0) {
+          this.resetTurnActionTracking(ws);
+        }
         ws.data.pendingUserTranscript += event.text;
         this.cancelIdleTimers(ws);
       } else {
         this.flushTranscripts(ws, "user");
         ws.data.pendingAssistantTranscript += event.text;
+        ws.data.turnAssistantTranscript += event.text;
       }
     } else if (event.type === "live_closed") {
       this.flushTranscripts(ws);
+      this.resetTurnActionTracking(ws);
       this.clearTimers(ws);
       ws.data.bridge = null;
       ws.data.connecting = false;
@@ -946,6 +1032,7 @@ export class VoiceCoordinator {
     const trimmed = text.trim();
     if (trimmed) {
       this.flushTranscripts(ws);
+      this.resetTurnActionTracking(ws);
       this.history?.append({ type: "user_transcript", text: trimmed, source: "text" });
     }
     ws.data.bridge?.sendText(text);

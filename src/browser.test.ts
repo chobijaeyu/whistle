@@ -698,4 +698,17 @@ describe("public/index.html call startup cancellation and mic lifecycle", () => 
     await Bun.sleep(55);
     expect(h.state.briefListening).toBe(false);
   });
+
+  test("renders warning banner in conversation stream when server emits warning message", () => {
+    const h = createBrowserHarness();
+    h.receive({
+      type: "warning",
+      kind: "unverified_send_claim",
+      message: "模型回复似乎表示已发送，但本轮没有成功的 send_to_agent 调用。",
+    });
+    const stream = h.getEl("stream");
+    const banner = stream.children.find((c) => c.className === "warning-banner");
+    expect(banner).toBeDefined();
+    expect(banner?.textContent).toContain("模型回复似乎表示已发送");
+  });
 });

@@ -808,7 +808,7 @@
       overflow-y: auto;
     }
 
-    /* Error Banner */
+    /* Error & Warning Banners */
     .error-banner {
       max-width: 780px;
       width: 100%;
@@ -818,6 +818,19 @@
       background: var(--red-soft);
       border: 1px solid rgba(244, 63, 94, 0.38);
       color: #fecdd3;
+      font-size: 12.5px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+    }
+    .warning-banner {
+      max-width: 780px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 9px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--amber-soft);
+      border: 1px solid rgba(245, 158, 11, 0.42);
+      color: #fde68a;
       font-size: 12.5px;
       line-height: 1.45;
       white-space: pre-wrap;
@@ -1551,6 +1564,16 @@
       const div = document.createElement("div");
       div.className = "error-banner";
       div.textContent = message;
+      el.stream.appendChild(div);
+      scrollStream(stick);
+    }
+
+    function appendWarning(message) {
+      hideWelcome();
+      const stick = isNearBottom();
+      const div = document.createElement("div");
+      div.className = "warning-banner";
+      div.textContent = `⚠ ${message}`;
       el.stream.appendChild(div);
       scrollStream(stick);
     }
@@ -2383,6 +2406,8 @@
           else state.activeTools = Math.max(0, state.activeTools - 1);
           upsertToolCall(msg);
           renderChrome();
+        } else if (msg.type === "warning") {
+          appendWarning(msg.message);
         } else if (msg.type === "error") {
           appendError(msg.message);
           if (state.callPhase === "connecting") {
