@@ -158,98 +158,102 @@ export type BridgeFactory = (
   options: LiveBridgeOptions,
 ) => LiveBridgeLike;
 
-export interface TurnSendAttempt {
-  target?: string;
+export interface SendReceiptItem {
+  callId: string;
+  target: string;
   paneId?: string;
-  label?: string;
+  label: string;
   message?: string;
   ok: boolean;
   reason?: string;
-  timestamp?: number;
 }
 
-const NEGATED_ACTION_RE =
-  /(?:没有发|没发|还没发|未发送|发送失败|没能发|无法发送|发不出去|没有执行|没执行|未执行|执行失败|没有转达|未转达|\b(?:not|never|wasn't|was not|didn't|did not|couldn't|could not|unable to|failed to)\s+(?:send|sent|dispatch|dispatched|forward|forwarded|execute|executed)\b)/i;
-
-const ACTION_COMPLETION_CLAIM_RE =
-  /(?:已发送|已经发送|已经发给|已发给|发给了|发过去了|已经发过去了|发出去了|发给[^，。！？\n]{1,16}了|已经发了|(?<![开触引爆挥颁转研])发了|让[它他]去?执行了|让[它他]去做了|叫[它他]去?(?:做|执行)了|已执行|已经执行|已转达|已经转达|已下发|已经下发|\b(?:sent|dispatched|forwarded)\b)/i;
-
-const ACTION_PROMISE_CLAIM_RE =
-  /(?:(?:(?:我)?(?:现在)?这就|马上|立刻|我去)(?:(?:去)?(?:让|叫|发|转达|转给|通知|告诉|派|安排)|把[^，。！？\n]{1,24}(?:发|转|传|告诉|通知|同步|提交|交))|\b(?:i(?:'ll| will)|let me)\s+(?:send|dispatch|forward|relay|pass|tell|ask|have)\b)/i;
-
-export interface ActionClaimMatch {
-  kind: "completed" | "promised";
-  phrase: string;
+export interface InFlightSendCall {
+  callId: string;
+  target: string;
+  message?: string;
+  startedAt: number;
 }
 
-const CLAUSE_SPLIT_RE = /[，,。！？!?;；\n]+/;
-
-const FAILURE_REPORT_RE =
-  /(?:找不到|没找到|未找到|不存在|失败|没有发|没发|还没发|未发送|无法发送|发不出去|没有执行|没执行|未执行|有歧义|同名|选哪|\b(?:not found|failed|couldn't|could not|didn't|did not|unable to|ambiguous)\b)/i;
-
-function splitClauses(text: string): string[] {
-  return text
-    .split(CLAUSE_SPLIT_RE)
-    .map((c) => c.trim())
-    .filter((c) => c.length > 0);
+export interface ActiveProposal {
+  id: string;
+  paneId: string;
+  label: string;
+  summary: string;
+  createdAt: number;
 }
 
-export function detectActionClaim(text: string): ActionClaimMatch | null {
-  const clauses = splitClauses(text);
-  if (clauses.length === 0) return null;
-  let promisedMatch: ActionClaimMatch | null = null;
-  for (const clause of clauses) {
-    if (NEGATED_ACTION_RE.test(clause)) continue;
-    const completed = ACTION_COMPLETION_CLAIM_RE.exec(clause);
-    if (completed) return { kind: "completed", phrase: completed[0] };
-    if (!promisedMatch) {
-      const promised = ACTION_PROMISE_CLAIM_RE.exec(clause);
-      if (promised) promisedMatch = { kind: "promised", phrase: promised[0] };
+export interface PendingSendRequest {
+  id: string;
+  proposalId?: string;
+  paneId: string;
+  label: string;
+  proposalSummary: string;
+  userText: string;
+  createdAt: number;
+  called: boolean;
+}
+
+export interface RecentSpokenBrief {
+  brief: AgentBrief;
+  spokenAt: number;
+  speakId?: number;
+}
+
+export function formatSendFailureReason(reason?: string): string {
+  const trimmed = reason?.trim();
+  if (!trimmed) return "未知原因";
+  if (trimmed === "not_found") return "找不到目标";
+  if (trimmed === "ambiguous") return "有多个同名目标";
+  if (trimmed === "target and message are required") return "缺少目标或内容";
+  return trimmed;
+}
+
+export function formatSendReceiptSpeech(items: readonly SendReceiptItem[]): string {
+  if (items.length === 0) return "";
+  if (items.length === 1) {
+    const item = items[0]!;
+    if (item.ok) {
+      return `已发到 ${item.label}`;
     }
+    return `发到 ${item.label} 失败，${formatSendFailureReason(item.reason)}`;
   }
-  return promisedMatch;
+  return items
+    .map((item) =>
+      item.ok
+        ? `已发到 ${item.label}`
+        : `发到 ${item.label} 失败，${formatSendFailureReason(item.reason)}`,
+    )
+    .join("；");
 }
 
-function attemptOutcomeKey(attempt: TurnSendAttempt): string {
-  const targetKey = (attempt.paneId || attempt.target || "__unknown__").trim().toLowerCase();
-  const msgKey = (attempt.message || "").trim().toLowerCase();
-  return `${targetKey}::${msgKey}`;
-}
+const SLEEP_OR_EXIT_RE =
+  /(?:退下|退一下|休息|挂了|先这样|就这样|拜拜|\b(?:sleep|bye|goodbye|that's all|stop listening)\b)/i;
 
-function matchesResolvedSend(failed: TurnSendAttempt, succeeded: TurnSendAttempt): boolean {
-  const failMsg = (failed.message || "").trim().toLowerCase();
-  const okMsg = (succeeded.message || "").trim().toLowerCase();
-  if (failMsg !== okMsg) return false;
-  const failTarget = (failed.paneId || failed.target || "").trim().toLowerCase();
-  if (!failTarget) return false;
-  const okPane = (succeeded.paneId || "").trim().toLowerCase();
-  const okTarget = (succeeded.target || "").trim().toLowerCase();
-  const okLabel = (succeeded.label || "").trim().toLowerCase();
-  return failTarget === okPane || failTarget === okTarget || (okLabel.length > 0 && (failTarget === okLabel || okLabel.includes(failTarget)));
-}
+const PROPOSAL_REJECT_RE =
+  /(?:不要|不用|不行|不同意|先别|别发|别改|别修|别动|算了|取消|跳过|不改了|不修了|不发了|不合并|\b(?:no|nope|nah|don't|do not|cancel|skip|reject|never\s*mind)\b)/i;
 
-function isFailureHonestlyReported(assistantText: string, failed: TurnSendAttempt): boolean {
-  const names = [failed.target, failed.paneId, failed.label]
-    .map((s) => s?.trim().toLowerCase())
-    .filter((s): s is string => Boolean(s));
-  if (names.length === 0) return false;
-  const clauses = splitClauses(assistantText);
-  let reportedFailure = false;
-  for (const clause of clauses) {
-    const lower = clause.toLowerCase();
-    if (!names.some((n) => lower.includes(n))) continue;
-    if (FAILURE_REPORT_RE.test(clause)) {
-      reportedFailure = true;
-    } else if (!NEGATED_ACTION_RE.test(clause) && ACTION_COMPLETION_CLAIM_RE.test(clause)) {
-      return false;
-    }
+const PROPOSAL_NON_APPROVAL_RE =
+  /(?:[?？]|暂停|等等|等一下|先等等|稍等|我自己|我先看|我知道了|知道了|明白|理解|为什么|什么|怎么|哪[个里些]|多少|[吗呢](?:$|[。！!，,、\s])|\b(?:wait|hold on|why|what|how|which|myself)\b)/i;
+
+const PROPOSAL_EXACT_APPROVAL_RE =
+  /^(?:好|好的|好啊|好呀|好吧|行|行的|行吧|可以|可以的|可以吧|同意|没问题|没问题啊|确认|批准|准了|嗯|嗯好|嗯好的|就这么办|按这个办|照办|开始|开始吧|执行|执行吧|继续|继续吧|发吧|发过去|发过去吧|发给[它他]吧?|去改|去改吧|去修改|去修改吧|去修|去修吧|去执行|去执行吧|去做|去做吧|合并|合并吧|改吧|修吧|弄吧|办吧|安排|安排吧|yes|yeah|yep|yup|ok|okay|sure|go ahead|do it|approve|approved|proceed|confirm|confirmed|send it|sounds good|let's do it|please proceed)$/i;
+
+const PROPOSAL_LEAD_APPROVAL_RE =
+  /^(?:(?:好|好的|行|可以|同意|没问题|确认|批准|嗯)(?:[，,、\s]|$)|(?:yes|yeah|yep|ok|okay|sure|go ahead|approved?)\b|(?:去修改|去修|去改|去执行|去做|发过去|发给[它他]|直接合并|直接改|直接修|开始修改|开始执行|合并吧|执行吧|修改吧|发吧))/i;
+
+export function classifyProposalResponse(text: string): "approve" | "reject" | "other" {
+  const raw = text.trim();
+  if (!raw) return "other";
+  if (SLEEP_OR_EXIT_RE.test(raw)) return "other";
+  if (PROPOSAL_REJECT_RE.test(raw)) return "reject";
+  if (PROPOSAL_NON_APPROVAL_RE.test(raw)) return "other";
+  const normalized = raw.replace(/[。！？!?.，,、\s]+$/g, "").trim();
+  if (!normalized) return "other";
+  if (PROPOSAL_EXACT_APPROVAL_RE.test(normalized) || PROPOSAL_LEAD_APPROVAL_RE.test(normalized)) {
+    return "approve";
   }
-  return reportedFailure;
-}
-
-export function detectActionCompletionClaim(text: string): string | null {
-  const match = detectActionClaim(text);
-  return match && match.kind === "completed" ? match.phrase : null;
+  return "other";
 }
 
 export interface ClientSocketData {
@@ -267,17 +271,23 @@ export interface ClientSocketData {
   sleepPending: boolean;
   sleepTimer: ReturnType<typeof setTimeout> | null;
   activeToolCount: number;
-  recentSpokenBriefs: AgentBrief[];
+  recentSpokenBriefs: RecentSpokenBrief[];
   speakingBrief: boolean;
   activeSpeakId: number;
   speakTimeoutTimer: ReturnType<typeof setTimeout> | null;
   pendingUserTranscript: string;
   pendingAssistantTranscript: string;
-  turnAssistantTranscript: string;
-  turnSendToAgentAttempts: TurnSendAttempt[];
-  turnSendOutcomes: Map<string, TurnSendAttempt>;
-  turnPrematureClaimPhrase: string | null;
-  pendingUnconfirmedSends: TurnSendAttempt[];
+  inFlightSendCalls: Map<string, InFlightSendCall>;
+  pendingReceiptItems: SendReceiptItem[];
+  receiptBatchScheduled: boolean;
+  receiptFlushTimer: ReturnType<typeof setTimeout> | null;
+  receiptDispatchChain: Promise<void>;
+  nextReceiptId: number;
+  nextFallbackSendCallSeq: number;
+  nextProposalSeq: number;
+  nextPendingSendSeq: number;
+  activeProposal: ActiveProposal | null;
+  pendingSend: PendingSendRequest | null;
 }
 
 export interface VoiceClient {
@@ -307,11 +317,17 @@ export function createClientSocketData(pace: SpeechPace, lastActiveSeq = 0): Cli
     speakTimeoutTimer: null,
     pendingUserTranscript: "",
     pendingAssistantTranscript: "",
-    turnAssistantTranscript: "",
-    turnSendToAgentAttempts: [],
-    turnSendOutcomes: new Map(),
-    turnPrematureClaimPhrase: null,
-    pendingUnconfirmedSends: [],
+    inFlightSendCalls: new Map(),
+    pendingReceiptItems: [],
+    receiptBatchScheduled: false,
+    receiptFlushTimer: null,
+    receiptDispatchChain: Promise.resolve(),
+    nextReceiptId: 0,
+    nextFallbackSendCallSeq: 0,
+    nextProposalSeq: 0,
+    nextPendingSendSeq: 0,
+    activeProposal: null,
+    pendingSend: null,
   };
 }
 
@@ -437,7 +453,20 @@ export type ServerMessage =
       listenWindowMs: number;
     }
   | { type: "brief_tts_idle"; speakId: number }
-  | { type: "warning"; kind: string; message: string }
+  | {
+      type: "send_receipt";
+      receiptId: number;
+      items: SendReceiptItem[];
+      spokenText: string;
+      audio: TtsAudio | null;
+    }
+  | {
+      type: "warning";
+      kind: string;
+      message: string;
+      spokenText?: string;
+      audio?: TtsAudio | null;
+    }
   | {
       type: "voice_state";
       state: VoiceMode;
@@ -480,6 +509,7 @@ export interface VoiceCoordinatorOptions {
   mergeBriefs?: BriefMerger | null;
   history?: HistoryWriter | null;
   briefSpeakTimeoutMs?: number;
+  receiptBatchWaitMs?: number;
   now?: () => number;
   sleepTimeoutMs?: number;
   sleepGraceMs?: number;
@@ -488,7 +518,7 @@ export interface VoiceCoordinatorOptions {
 const RECENT_BRIEF_CONTEXT_TTL_MS = 10 * 60 * 1000;
 const MAX_RECENT_SPOKEN_BRIEFS = 5;
 const DEFAULT_BRIEF_SPEAK_TIMEOUT_MS = 90_000;
-const RECENT_SEND_SUCCESS_WINDOW_MS = 30_000;
+const DEFAULT_RECEIPT_BATCH_WAIT_MS = 1500;
 
 export class VoiceCoordinator {
   readonly clients = new Set<VoiceClient>();
@@ -499,6 +529,7 @@ export class VoiceCoordinator {
   private readonly mergeBriefs: BriefMerger | null;
   private readonly history: HistoryWriter | null;
   private readonly briefSpeakTimeoutMs: number;
+  private readonly receiptBatchWaitMs: number;
   private readonly now: () => number;
   private readonly sleepTimeoutMs: number;
   private readonly sleepGraceMs: number;
@@ -513,6 +544,7 @@ export class VoiceCoordinator {
     this.mergeBriefs = options.mergeBriefs ?? null;
     this.history = options.history ?? null;
     this.briefSpeakTimeoutMs = options.briefSpeakTimeoutMs ?? DEFAULT_BRIEF_SPEAK_TIMEOUT_MS;
+    this.receiptBatchWaitMs = options.receiptBatchWaitMs ?? DEFAULT_RECEIPT_BATCH_WAIT_MS;
     this.now = options.now ?? Date.now;
     this.sleepTimeoutMs = options.sleepTimeoutMs ?? 3500;
     this.sleepGraceMs = options.sleepGraceMs ?? 900;
@@ -527,103 +559,267 @@ export class VoiceCoordinator {
     this.clients.add(ws);
   }
 
-  private resetTurnActionTracking(ws: VoiceClient): void {
-    ws.data.turnAssistantTranscript = "";
-    ws.data.turnSendToAgentAttempts = [];
-    ws.data.turnSendOutcomes.clear();
-    ws.data.turnPrematureClaimPhrase = null;
+  private resetSendState(ws: VoiceClient): void {
+    if (ws.data.receiptFlushTimer) {
+      clearTimeout(ws.data.receiptFlushTimer);
+      ws.data.receiptFlushTimer = null;
+    }
+    ws.data.inFlightSendCalls.clear();
+    ws.data.pendingReceiptItems = [];
+    ws.data.receiptBatchScheduled = false;
+    ws.data.activeProposal = null;
+    ws.data.pendingSend = null;
   }
 
-  private prunePendingUnconfirmedSends(ws: VoiceClient): void {
-    const cutoff = this.now() - RECENT_SEND_SUCCESS_WINDOW_MS;
-    ws.data.pendingUnconfirmedSends = ws.data.pendingUnconfirmedSends.filter((a) => (a.timestamp ?? 0) >= cutoff);
+  registerPendingSend(
+    ws: VoiceClient,
+    req: { paneId: string; label: string; proposalSummary: string; userText: string; proposalId?: string },
+  ): PendingSendRequest {
+    const pending: PendingSendRequest = {
+      id: `pending-${++ws.data.nextPendingSendSeq}`,
+      ...(req.proposalId ? { proposalId: req.proposalId } : {}),
+      paneId: req.paneId,
+      label: req.label,
+      proposalSummary: req.proposalSummary,
+      userText: req.userText,
+      createdAt: this.now(),
+      called: false,
+    };
+    ws.data.pendingSend = pending;
+    return pending;
   }
 
-  private checkTurnActionConsistency(ws: VoiceClient): void {
-    const assistantText = ws.data.turnAssistantTranscript.trim();
-    const attempts = [...ws.data.turnSendToAgentAttempts];
-    const outcomes = [...ws.data.turnSendOutcomes.values()];
-    const prematurePhrase = ws.data.turnPrematureClaimPhrase;
-    this.resetTurnActionTracking(ws);
-    this.prunePendingUnconfirmedSends(ws);
-
-    const failedOutcomes = outcomes.filter((a) => !a.ok);
-    const succeededOutcomes = outcomes.filter((a) => a.ok);
-    const claim = assistantText ? detectActionClaim(assistantText) : null;
-
-    if (prematurePhrase && succeededOutcomes.length > 0 && failedOutcomes.length === 0) {
-      const message = `模型在 send_to_agent 成功返回前就声称已发送（"${prematurePhrase}"），请核实指令执行顺序。`;
-      this.history?.append({
-        type: "warning",
-        kind: "unverified_send_claim",
-        message,
-        details: {
-          claimKind: "premature",
-          matchedPhrase: prematurePhrase,
-          assistantText,
-          sendAttempts: attempts,
-        },
-      });
-      this.send(ws, {
-        type: "warning",
-        kind: "unverified_send_claim",
-        message,
-      });
-      return;
-    }
-
-    if (!claim) {
-      if (failedOutcomes.length === 0 && succeededOutcomes.length > 0) {
-        ws.data.pendingUnconfirmedSends.push(...succeededOutcomes);
-      }
-      return;
-    }
-
-    const unacknowledgedFailures = failedOutcomes.filter((f) => !isFailureHonestlyReported(assistantText, f));
-    if (unacknowledgedFailures.length === 0) {
-      if (succeededOutcomes.length > 0) {
-        return;
-      }
-      if (claim.kind === "completed" && ws.data.pendingUnconfirmedSends.length > 0) {
-        ws.data.pendingUnconfirmedSends = [];
+  private setActiveProposalFromBriefs(
+    ws: VoiceClient,
+    briefs: readonly AgentBrief[],
+    createdAt = this.now(),
+  ): void {
+    for (let i = briefs.length - 1; i >= 0; i--) {
+      const b = briefs[i]!;
+      if (isDecisionBrief(b)) {
+        ws.data.activeProposal = {
+          id: `prop-${++ws.data.nextProposalSeq}`,
+          paneId: b.paneId,
+          label: b.label,
+          summary: b.decision?.trim() || b.headline || b.spoken,
+          createdAt,
+        };
         return;
       }
     }
+  }
 
-    const failedSummary = unacknowledgedFailures
-      .map((f) => `${f.target ?? f.paneId ?? "未知目标"}（${f.reason ?? "未知原因"}）`)
-      .join("、");
+  private onUserUtterance(ws: VoiceClient, userText: string): void {
+    const proposal = ws.data.activeProposal;
+    if (!proposal) return;
+    if (this.now() - proposal.createdAt > RECENT_BRIEF_CONTEXT_TTL_MS) {
+      ws.data.activeProposal = null;
+      return;
+    }
+    const kind = classifyProposalResponse(userText);
+    if (kind === "reject") {
+      ws.data.activeProposal = null;
+      ws.data.pendingSend = null;
+      return;
+    }
+    if (kind === "approve") {
+      this.registerPendingSend(ws, {
+        proposalId: proposal.id,
+        paneId: proposal.paneId,
+        label: proposal.label,
+        proposalSummary: proposal.summary,
+        userText,
+      });
+    }
+  }
+
+  private handleSendToAgentResult(
+    ws: VoiceClient,
+    event: Extract<LiveOutboundEvent, { type: "tool_call" }>,
+  ): void {
+    let callId = event.callId?.trim();
+    let inFlight: InFlightSendCall | undefined;
+    if (callId) {
+      inFlight = ws.data.inFlightSendCalls.get(callId);
+      if (inFlight) ws.data.inFlightSendCalls.delete(callId);
+    } else {
+      const argTarget = typeof event.args["target"] === "string" ? event.args["target"].trim() : "";
+      const argMsg = typeof event.args["message"] === "string" ? event.args["message"].trim() : undefined;
+      for (const [id, item] of ws.data.inFlightSendCalls.entries()) {
+        if (item.target === argTarget && (!argMsg || item.message === argMsg)) {
+          callId = id;
+          inFlight = item;
+          ws.data.inFlightSendCalls.delete(id);
+          break;
+        }
+      }
+      if (!callId) {
+        callId = `send-${++ws.data.nextFallbackSendCallSeq}`;
+      }
+    }
+
+    const ok = event.status === "done" && event.result?.["ok"] === true;
+    const target =
+      (typeof event.args["target"] === "string" ? event.args["target"].trim() : "") ||
+      (typeof event.result?.["target"] === "string" ? event.result["target"].trim() : "") ||
+      inFlight?.target ||
+      "";
+    const paneId = typeof event.result?.["pane_id"] === "string" ? event.result["pane_id"].trim() : undefined;
+    const label =
+      (typeof event.result?.["label"] === "string" ? event.result["label"].trim() : "") ||
+      paneId ||
+      target ||
+      "未知目标";
     const message =
-      claim.kind === "promised"
-        ? unacknowledgedFailures.length > 0
-          ? `模型许诺要发送指令但未成功执行，本轮有 send_to_agent 调用失败：${failedSummary}，相关指令并未送达。`
-          : `模型许诺要发送指令但未实际执行，本轮没有调用 send_to_agent，指令并未发出。`
-        : unacknowledgedFailures.length > 0
-          ? `模型声称已发送，但本轮有 send_to_agent 调用失败：${failedSummary}，相关指令并未送达。`
-          : `模型声称已发送，但本轮没有成功的 send_to_agent 调用，指令可能并未送达。`;
+      (typeof event.args["message"] === "string" ? event.args["message"].trim() : "") ||
+      (typeof event.result?.["sent"] === "string" ? event.result["sent"].trim() : "") ||
+      inFlight?.message ||
+      undefined;
+    const reason = !ok
+      ? typeof event.result?.["reason"] === "string"
+        ? event.result["reason"].trim()
+        : event.summary?.trim() || "未知原因"
+      : undefined;
 
+    const receiptItem: SendReceiptItem = {
+      callId,
+      target: target || paneId || label,
+      ...(paneId ? { paneId } : {}),
+      label,
+      ...(message ? { message } : {}),
+      ok,
+      ...(reason ? { reason } : {}),
+    };
+
+    ws.data.pendingReceiptItems.push(receiptItem);
+    this.scheduleReceiptFlush(ws);
+  }
+
+  private scheduleReceiptFlush(ws: VoiceClient): void {
+    if (ws.data.inFlightSendCalls.size === 0) {
+      if (ws.data.receiptFlushTimer) {
+        clearTimeout(ws.data.receiptFlushTimer);
+        ws.data.receiptFlushTimer = null;
+      }
+      if (!ws.data.receiptBatchScheduled) {
+        ws.data.receiptBatchScheduled = true;
+        queueMicrotask(() => {
+          ws.data.receiptBatchScheduled = false;
+          if (this.clients.has(ws) && ws.data.inFlightSendCalls.size === 0 && ws.data.pendingReceiptItems.length > 0) {
+            this.flushPendingReceipts(ws);
+          }
+        });
+      }
+      return;
+    }
+
+    if (!ws.data.receiptFlushTimer) {
+      ws.data.receiptFlushTimer = setTimeout(() => {
+        ws.data.receiptFlushTimer = null;
+        if (this.clients.has(ws) && ws.data.pendingReceiptItems.length > 0) {
+          this.flushPendingReceipts(ws);
+        }
+      }, this.receiptBatchWaitMs);
+    }
+  }
+
+  private flushPendingReceipts(ws: VoiceClient): void {
+    if (ws.data.receiptFlushTimer) {
+      clearTimeout(ws.data.receiptFlushTimer);
+      ws.data.receiptFlushTimer = null;
+    }
+    const items = ws.data.pendingReceiptItems.splice(0, ws.data.pendingReceiptItems.length);
+    if (items.length === 0) return;
+
+    const receiptId = ++ws.data.nextReceiptId;
+    const spokenText = formatSendReceiptSpeech(items);
+
+    ws.data.receiptDispatchChain = ws.data.receiptDispatchChain
+      .then(async () => {
+        if (!this.clients.has(ws)) return;
+        let audio: TtsAudio | null = null;
+        if (this.synthesizeSpeech && spokenText) {
+          try {
+            audio = await this.synthesizeSpeech(spokenText);
+          } catch {
+            audio = null;
+          }
+        }
+        if (!this.clients.has(ws)) return;
+        this.history?.append({
+          type: "send_receipt",
+          receiptId,
+          items,
+          spokenText,
+          ttsEngine: audio ? "gemini" : "browser_fallback",
+        });
+        this.send(ws, {
+          type: "send_receipt",
+          receiptId,
+          items,
+          spokenText,
+          audio,
+        });
+      })
+      .catch(() => {
+        // Never break the per-client dispatch chain.
+      });
+  }
+
+  private emitUnfulfilledPendingSendWarning(ws: VoiceClient, pending: PendingSendRequest): void {
+    const spokenText = "这条没有发出";
+    const message = `这条没有发出（目标：${pending.label}，已确认「${pending.userText}」，但本轮未调用 send_to_agent）。`;
     this.history?.append({
       type: "warning",
-      kind: "unverified_send_claim",
+      kind: "pending_send_not_dispatched",
       message,
       details: {
-        claimKind: claim.kind,
-        matchedPhrase: claim.phrase,
-        assistantText,
-        sendAttempts: attempts,
+        pendingSendId: pending.id,
+        ...(pending.proposalId ? { proposalId: pending.proposalId } : {}),
+        paneId: pending.paneId,
+        label: pending.label,
+        proposalSummary: pending.proposalSummary,
+        userText: pending.userText,
       },
     });
-    this.send(ws, {
-      type: "warning",
-      kind: "unverified_send_claim",
-      message,
-    });
+
+    if (!this.synthesizeSpeech) {
+      this.send(ws, {
+        type: "warning",
+        kind: "pending_send_not_dispatched",
+        message,
+        spokenText,
+        audio: null,
+      });
+      return;
+    }
+
+    ws.data.receiptDispatchChain = ws.data.receiptDispatchChain
+      .then(async () => {
+        if (!this.clients.has(ws)) return;
+        let audio: TtsAudio | null = null;
+        try {
+          audio = await this.synthesizeSpeech!(spokenText);
+        } catch {
+          audio = null;
+        }
+        if (!this.clients.has(ws)) return;
+        this.send(ws, {
+          type: "warning",
+          kind: "pending_send_not_dispatched",
+          message,
+          spokenText,
+          audio,
+        });
+      })
+      .catch(() => {
+        // Never break the per-client dispatch chain.
+      });
   }
 
   removeClient(ws: VoiceClient): void {
     this.flushTranscripts(ws);
-    this.resetTurnActionTracking(ws);
-    ws.data.pendingUnconfirmedSends = [];
+    this.resetSendState(ws);
     this.clearTimers(ws);
     ws.data.liveGen += 1;
     ws.data.connecting = false;
@@ -705,8 +901,7 @@ export class VoiceCoordinator {
 
   enterStandby(ws: VoiceClient, reason?: string): void {
     this.flushTranscripts(ws);
-    this.resetTurnActionTracking(ws);
-    ws.data.pendingUnconfirmedSends = [];
+    this.resetSendState(ws);
     this.clearTimers(ws);
     ws.data.activeToolCount = 0;
     ws.data.connecting = false;
@@ -748,6 +943,7 @@ export class VoiceCoordinator {
       ws.data.pendingUserTranscript = "";
       if (userText) {
         this.history?.append({ type: "user_transcript", text: userText, source: "voice" });
+        this.onUserUtterance(ws, userText);
       }
     }
     if (!role || role === "assistant") {
@@ -759,10 +955,16 @@ export class VoiceCoordinator {
     }
   }
 
-  private recordRecentSpokenBrief(ws: VoiceClient, brief: AgentBrief): void {
-    ws.data.recentSpokenBriefs.push(brief);
+  private recordRecentSpokenBrief(ws: VoiceClient, brief: AgentBrief, spokenAt = this.now(), speakId?: number): void {
+    const cutoff = this.now() - RECENT_BRIEF_CONTEXT_TTL_MS;
+    ws.data.recentSpokenBriefs = ws.data.recentSpokenBriefs.filter((item) => item.spokenAt >= cutoff);
+    ws.data.recentSpokenBriefs.push({
+      brief,
+      spokenAt,
+      ...(speakId !== undefined ? { speakId } : {}),
+    });
     while (ws.data.recentSpokenBriefs.length > MAX_RECENT_SPOKEN_BRIEFS) {
-      const nonDecisionIdx = ws.data.recentSpokenBriefs.findIndex((b) => !isDecisionBrief(b));
+      const nonDecisionIdx = ws.data.recentSpokenBriefs.findIndex((item) => !isDecisionBrief(item.brief));
       if (nonDecisionIdx !== -1) {
         ws.data.recentSpokenBriefs.splice(nonDecisionIdx, 1);
       } else {
@@ -774,14 +976,22 @@ export class VoiceCoordinator {
   private seedRecentBriefContext(ws: VoiceClient, bridge: LiveBridgeLike): void {
     if (!bridge.isOpen() || ws.data.recentSpokenBriefs.length === 0) return;
     const cutoff = this.now() - RECENT_BRIEF_CONTEXT_TTL_MS;
-    const fresh = ws.data.recentSpokenBriefs.filter((b) => b.timestamp >= cutoff);
-    if (fresh.length === 0) {
+    const freshEntries = ws.data.recentSpokenBriefs.filter((item) => item.spokenAt >= cutoff);
+    if (freshEntries.length === 0) {
       ws.data.recentSpokenBriefs = [];
       return;
     }
+    const freshBriefs = freshEntries.map((item) => item.brief);
     try {
-      if (bridge.seedBriefContext(fresh)) {
+      if (bridge.seedBriefContext(freshBriefs)) {
         ws.data.recentSpokenBriefs = [];
+        for (let i = freshEntries.length - 1; i >= 0; i--) {
+          const entry = freshEntries[i]!;
+          if (isDecisionBrief(entry.brief)) {
+            this.setActiveProposalFromBriefs(ws, [entry.brief], entry.spokenAt);
+            break;
+          }
+        }
       }
     } catch {
       // Keep context for retry if bridge failed mid-send.
@@ -805,10 +1015,6 @@ export class VoiceCoordinator {
       console.warn(`[whistle] brief TTS completion timed out (speakId=${speakId}) — advancing backlog`);
       this.handleBriefTtsDone(ws, speakId);
     }, this.briefSpeakTimeoutMs);
-
-    for (const brief of sorted) {
-      this.recordRecentSpokenBrief(ws, brief);
-    }
 
     let spokenText: string;
     if (spokenTextOverride !== undefined) {
@@ -858,6 +1064,11 @@ export class VoiceCoordinator {
       return false;
     }
 
+    const spokenAt = this.now();
+    for (const brief of sorted) {
+      this.recordRecentSpokenBrief(ws, brief, spokenAt, speakId);
+    }
+
     this.history?.append({
       type: "brief_spoken",
       speakId,
@@ -882,6 +1093,12 @@ export class VoiceCoordinator {
 
   handleBriefTtsDone(ws: VoiceClient, speakId: number): void {
     if (!this.clients.has(ws) || ws.data.activeSpeakId !== speakId) return;
+    const finishedAt = this.now();
+    for (const entry of ws.data.recentSpokenBriefs) {
+      if (entry.speakId === speakId) {
+        entry.spokenAt = finishedAt;
+      }
+    }
     if (ws.data.speakTimeoutTimer) {
       clearTimeout(ws.data.speakTimeoutTimer);
       ws.data.speakTimeoutTimer = null;
@@ -927,6 +1144,7 @@ export class VoiceCoordinator {
     try {
       const sent = bridge.announceBriefs(fresh);
       if (sent) {
+        this.setActiveProposalFromBriefs(ws, fresh, this.now());
         this.history?.append({
           type: "brief_spoken",
           mode: "live",
@@ -953,46 +1171,32 @@ export class VoiceCoordinator {
       if (event.status === "running") {
         this.flushTranscripts(ws);
         ws.data.activeToolCount += 1;
+        if (event.name === "send_to_agent") {
+          if (ws.data.pendingSend) {
+            ws.data.pendingSend.called = true;
+          }
+          ws.data.activeProposal = null;
+          const callId = event.callId?.trim() || `send-${++ws.data.nextFallbackSendCallSeq}`;
+          const target = typeof event.args["target"] === "string" ? event.args["target"].trim() : "";
+          const message = typeof event.args["message"] === "string" ? event.args["message"].trim() : undefined;
+          ws.data.inFlightSendCalls.set(callId, {
+            callId,
+            target,
+            ...(message ? { message } : {}),
+            startedAt: this.now(),
+          });
+        }
         if (event.name !== "sleep_companion") {
           this.cancelIdleTimers(ws);
         }
       } else {
         ws.data.activeToolCount = Math.max(0, ws.data.activeToolCount - 1);
         if (event.name === "send_to_agent") {
-          const ok = event.status === "done" && event.result?.["ok"] === true;
-          const target = typeof event.args["target"] === "string" ? event.args["target"].trim() : undefined;
-          const paneId = typeof event.result?.["pane_id"] === "string" ? event.result["pane_id"] : undefined;
-          const label = typeof event.result?.["label"] === "string" ? event.result["label"] : undefined;
-          const message =
-            typeof event.args["message"] === "string"
-              ? event.args["message"].trim()
-              : typeof event.result?.["sent"] === "string"
-                ? event.result["sent"].trim()
-                : undefined;
-          const reason =
-            typeof event.result?.["reason"] === "string"
-              ? event.result["reason"]
-              : event.status === "error"
-                ? event.summary
-                : undefined;
-          const attempt: TurnSendAttempt = {
-            ...(target ? { target } : {}),
-            ...(paneId ? { paneId } : {}),
-            ...(label ? { label } : {}),
-            ...(message ? { message } : {}),
-            ok,
-            ...(reason ? { reason } : {}),
-            timestamp: this.now(),
-          };
-          ws.data.turnSendToAgentAttempts.push(attempt);
-          if (ok) {
-            for (const [existingKey, existing] of ws.data.turnSendOutcomes.entries()) {
-              if (!existing.ok && matchesResolvedSend(existing, attempt)) {
-                ws.data.turnSendOutcomes.delete(existingKey);
-              }
-            }
+          if (ws.data.pendingSend) {
+            ws.data.pendingSend.called = true;
           }
-          ws.data.turnSendOutcomes.set(attemptOutcomeKey(attempt), attempt);
+          ws.data.activeProposal = null;
+          this.handleSendToAgentResult(ws, event);
         }
         this.history?.append({
           type: "tool_call",
@@ -1005,6 +1209,8 @@ export class VoiceCoordinator {
       }
     } else if (event.type === "sleep_requested") {
       ws.data.sleepPending = true;
+      ws.data.pendingSend = null;
+      ws.data.activeProposal = null;
       if (ws.data.sleepTimer) clearTimeout(ws.data.sleepTimer);
       ws.data.sleepTimer = setTimeout(() => {
         if (ws.data.liveGen === gen && ws.data.sleepPending) {
@@ -1017,7 +1223,15 @@ export class VoiceCoordinator {
         // Model is still performing background reasoning; keep session active.
       } else {
         this.flushTranscripts(ws);
-        this.checkTurnActionConsistency(ws);
+        if (ws.data.pendingReceiptItems.length > 0) {
+          this.flushPendingReceipts(ws);
+        }
+        const pending = ws.data.pendingSend;
+        ws.data.pendingSend = null;
+        if (pending && !pending.called && !ws.data.sleepPending) {
+          ws.data.activeProposal = null;
+          this.emitUnfulfilledPendingSendWarning(ws, pending);
+        }
         if (ws.data.sleepPending) {
           // Brief grace period so final audio chunks finish playing on the client.
           if (ws.data.sleepTimer) clearTimeout(ws.data.sleepTimer);
@@ -1032,39 +1246,20 @@ export class VoiceCoordinator {
       }
     } else if (event.type === "interrupted") {
       this.flushTranscripts(ws);
-      this.resetTurnActionTracking(ws);
-      ws.data.pendingUnconfirmedSends = [];
+      ws.data.pendingSend = null;
       this.cancelIdleTimers(ws);
     } else if (event.type === "transcript") {
       if (event.role === "user") {
         this.flushTranscripts(ws, "assistant");
-        if (ws.data.turnAssistantTranscript || ws.data.turnSendToAgentAttempts.length > 0) {
-          this.resetTurnActionTracking(ws);
-        }
-        ws.data.pendingUnconfirmedSends = [];
         ws.data.pendingUserTranscript += event.text;
         this.cancelIdleTimers(ws);
       } else {
         this.flushTranscripts(ws, "user");
         ws.data.pendingAssistantTranscript += event.text;
-        ws.data.turnAssistantTranscript += event.text;
-        if (!ws.data.turnPrematureClaimPhrase) {
-          this.prunePendingUnconfirmedSends(ws);
-          const hasSuccessSoFar =
-            ws.data.pendingUnconfirmedSends.length > 0 ||
-            [...ws.data.turnSendOutcomes.values()].some((a) => a.ok);
-          if (!hasSuccessSoFar) {
-            const c = detectActionClaim(ws.data.turnAssistantTranscript);
-            if (c && c.kind === "completed") {
-              ws.data.turnPrematureClaimPhrase = c.phrase;
-            }
-          }
-        }
       }
     } else if (event.type === "live_closed") {
       this.flushTranscripts(ws);
-      this.resetTurnActionTracking(ws);
-      ws.data.pendingUnconfirmedSends = [];
+      this.resetSendState(ws);
       this.clearTimers(ws);
       ws.data.bridge = null;
       ws.data.connecting = false;
@@ -1183,6 +1378,7 @@ export class VoiceCoordinator {
       try {
         const sent = target.client.data.bridge!.announceBrief(brief);
         if (sent) {
+          this.setActiveProposalFromBriefs(target.client, [brief], this.now());
           this.history?.append({
             type: "brief_spoken",
             mode: "live",
@@ -1239,9 +1435,8 @@ export class VoiceCoordinator {
     const trimmed = text.trim();
     if (trimmed) {
       this.flushTranscripts(ws);
-      this.resetTurnActionTracking(ws);
-      ws.data.pendingUnconfirmedSends = [];
       this.history?.append({ type: "user_transcript", text: trimmed, source: "text" });
+      this.onUserUtterance(ws, trimmed);
     }
     ws.data.bridge?.sendText(text);
   }

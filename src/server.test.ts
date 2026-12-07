@@ -10,9 +10,10 @@ import {
   BriefGate,
   PendingBriefQueue,
   VoiceCoordinator,
+  classifyProposalResponse,
   createClientSocketData,
-  detectActionCompletionClaim,
   createServerApp,
+  formatSendReceiptSpeech,
   selectRemoteCommandTargets,
   type BridgeFactory,
   type LiveBridgeLike,
@@ -756,100 +757,115 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
     hub.removeClient(tab);
   });
 
-  test("detectActionCompletionClaim flags sent/executed claims while ignoring negations and unrelated words", () => {
-    expect(detectActionCompletionClaim("我让它去执行了。")).not.toBeNull();
-    expect(detectActionCompletionClaim("已经发给 whistle Claude 了")).not.toBeNull();
-    expect(detectActionCompletionClaim("好的，发了")).not.toBeNull();
-    expect(detectActionCompletionClaim("I already sent the instruction.")).not.toBeNull();
-
-    expect(detectActionCompletionClaim("发送失败，没有发出去，找不到目标。")).toBeNull();
-    expect(detectActionCompletionClaim("Not sent because hc send exited with code 1.")).toBeNull();
-    expect(detectActionCompletionClaim("它刚开发了一个新接口。")).toBeNull();
-  });
-
-  test("writes history warning and notifies UI when assistant claims sent without successful send_to_agent", async () => {
+  test("send receipts: single success says only '已发到 <标签>', preserves tool_call history format, and records send_receipt", async () => {
     const entries: HistoryEventPayload[] = [];
-    const history: HistoryWriter = { append: (entry) => entries.push(entry) };
+    const ttsCalls: string[] = [];
     const { factory, created } = createControllableBridgeFactory();
     const hub = new VoiceCoordinator({
       cooldownSec: 0,
       pendingBriefs: new PendingBriefQueue(20),
       createBridge: factory,
-      history,
+      history: { append: (e) => entries.push(e) },
+      synthesizeSpeech: async (text) => {
+        ttsCalls.push(text);
+        return { data: "RECEIPT_PCM", mimeType: "audio/pcm;rate=24000" };
+      },
     });
 
     const tab = makeClient();
     hub.addClient(tab);
     await hub.openLiveForClient(tab);
 
-    // Turn 1: model hallucinates '我让它去执行了' without calling send_to_agent at all.
-    created[0]!.emit({ type: "transcript", role: "user", text: "让它跑一下测试" });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "好的，我让它去执行了。" });
-    created[0]!.emit({ type: "turn_complete" });
-
-    const warnings1 = entries.filter((e) => e.type === "warning");
-    expect(warnings1.length).toBe(1);
-    expect(warnings1[0]).toMatchObject({
-      type: "warning",
-      kind: "unverified_send_claim",
-    });
-    expect(tab.messages.some((m) => m.type === "warning" && m.kind === "unverified_send_claim")).toBe(true);
-
-    // Turn 2: send_to_agent fails with ok:false, yet model still claims '已发送'.
-    created[0]!.emit({ type: "transcript", role: "user", text: "再发一次" });
-    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t1", message: "run test" }, status: "running" });
+    // Real history-2026-12-07.jsonl line 26: send_to_agent succeeds for t4n / daily-work Claude.
+    const msg = "请修复 Codex 审查出的 3 个高危问题（发消息前未刷新列表、接通 Live 丢首句）以及 3 个中委问题。";
     created[0]!.emit({
       type: "tool_call",
+      callId: "call-26",
       name: "send_to_agent",
-      args: { target: "t1", message: "run test" },
-      status: "error",
-      summary: "hc send exited with code 1",
-      result: { ok: false, target: "t1", reason: "hc send exited with code 1", error: "hc send exited with code 1" },
+      args: { target: "t4n", message: msg },
+      status: "running",
     });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "已发送给 t1。" });
-    created[0]!.emit({ type: "turn_complete" });
+    created[0]!.emit({
+      type: "tool_call",
+      callId: "call-26",
+      name: "send_to_agent",
+      args: { target: "t4n", message: msg },
+      status: "done",
+      summary: "sent to daily-work Claude",
+      result: { ok: true, pane_id: "t4n", label: "daily-work Claude", sent: msg },
+    });
+    await Bun.sleep(10);
 
-    const warnings2 = entries.filter((e) => e.type === "warning");
-    expect(warnings2.length).toBe(2);
-    if (warnings2[1]?.type === "warning") {
-      expect(warnings2[1].message).toContain("hc send exited with code 1");
-    }
+    const receipts = tab.messages.filter((m) => m.type === "send_receipt");
+    expect(receipts.length).toBe(1);
+    expect(receipts[0]).toEqual({
+      type: "send_receipt",
+      receiptId: 1,
+      items: [
+        {
+          callId: "call-26",
+          target: "t4n",
+          paneId: "t4n",
+          label: "daily-work Claude",
+          message: msg,
+          ok: true,
+        },
+      ],
+      spokenText: "已发到 daily-work Claude",
+      audio: { data: "RECEIPT_PCM", mimeType: "audio/pcm;rate=24000" },
+    });
+    expect(ttsCalls).toEqual(["已发到 daily-work Claude"]);
 
-    // Turn 3: model honestly reports failure -> must NOT emit warning.
-    created[0]!.emit({ type: "transcript", role: "user", text: "发给 t9" });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "发送失败，没有发出去，找不到 t9。" });
-    created[0]!.emit({ type: "turn_complete" });
-    expect(entries.filter((e) => e.type === "warning").length).toBe(2);
+    // Existing tool_call history entry keeps exact unchanged format; new send_receipt entry is appended without audio.
+    expect(entries).toContainEqual({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t4n", message: msg },
+      status: "done",
+      summary: "sent to daily-work Claude",
+      result: { ok: true, pane_id: "t4n", label: "daily-work Claude", sent: msg },
+    });
+    expect(entries).toContainEqual({
+      type: "send_receipt",
+      receiptId: 1,
+      items: [
+        {
+          callId: "call-26",
+          target: "t4n",
+          paneId: "t4n",
+          label: "daily-work Claude",
+          message: msg,
+          ok: true,
+        },
+      ],
+      spokenText: "已发到 daily-work Claude",
+      ttsEngine: "gemini",
+    });
+    expect(JSON.stringify(entries)).not.toContain("RECEIPT_PCM");
 
-    // Turn 4: ambiguous/not_found send_to_agent tool_call results are recorded in history with unchanged format,
-    // and asking the user which candidate to pick does NOT trigger an unverified_send_claim warning.
+    // Ambiguous failure keeps tool_call history format unchanged and speaks failure reason + target.
     const candidates = [
       { pane_id: "t4n", label: "daily-work Claude", status: "working", cwd: "/Users/yu/bravestudio/daily-work" },
       { pane_id: "t4w", label: "daily-work Claude", status: "done", cwd: "/Users/yu/bravestudio/daily-work" },
     ];
-    created[0]!.emit({ type: "transcript", role: "user", text: "发给 daily-work Claude" });
     created[0]!.emit({
       type: "tool_call",
+      callId: "call-amb",
       name: "send_to_agent",
       args: { target: "daily-work Claude", message: "run test" },
       status: "running",
     });
     created[0]!.emit({
       type: "tool_call",
+      callId: "call-amb",
       name: "send_to_agent",
       args: { target: "daily-work Claude", message: "run test" },
       status: "error",
       summary: "ambiguous target: daily-work Claude (daily-work Claude [t4n], daily-work Claude [t4w])",
       result: { ok: false, reason: "ambiguous", candidates },
     });
-    created[0]!.emit({
-      type: "transcript",
-      role: "assistant",
-      text: "daily-work Claude 有两个，一个是运行中的 t4n，一个是已完成的 t4w，你要发给哪一个？",
-    });
-    created[0]!.emit({ type: "turn_complete" });
+    await Bun.sleep(10);
 
-    expect(entries.filter((e) => e.type === "warning").length).toBe(2);
     expect(entries).toContainEqual({
       type: "tool_call",
       name: "send_to_agent",
@@ -858,89 +874,343 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
       summary: "ambiguous target: daily-work Claude (daily-work Claude [t4n], daily-work Claude [t4w])",
       result: { ok: false, reason: "ambiguous", candidates },
     });
+    const receipts2 = tab.messages.filter((m) => m.type === "send_receipt");
+    expect(receipts2.length).toBe(2);
+    expect(receipts2[1]?.type === "send_receipt" ? receipts2[1].spokenText : "").toBe(
+      "发到 daily-work Claude 失败，有多个同名目标",
+    );
 
     hub.removeClient(tab);
   });
 
-  test("H3: warns with failed targets and reasons even when another send_to_agent succeeded in the same turn", async () => {
+  test("send receipts: two targets (one succeeds, one fails) announce each target and outcome separately", async () => {
     const entries: HistoryEventPayload[] = [];
-    const history: HistoryWriter = { append: (entry) => entries.push(entry) };
+    const ttsCalls: string[] = [];
     const { factory, created } = createControllableBridgeFactory();
     const hub = new VoiceCoordinator({
       cooldownSec: 0,
       pendingBriefs: new PendingBriefQueue(20),
       createBridge: factory,
-      history,
+      history: { append: (e) => entries.push(e) },
+      synthesizeSpeech: async (text) => {
+        ttsCalls.push(text);
+        return { data: "PCM", mimeType: "audio/pcm;rate=24000" };
+      },
     });
 
     const tab = makeClient();
     hub.addClient(tab);
     await hub.openLiveForClient(tab);
 
-    // Same turn: t1 succeeds, t2 fails (not_found), t3 fails (exit code 1), model claims all sent.
-    created[0]!.emit({ type: "transcript", role: "user", text: "给 t1 t2 t3 都发一下" });
-    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t1", message: "hi" }, status: "running" });
+    // Two targets invoked in parallel: t1 succeeds, t2 fails (not_found).
     created[0]!.emit({
       type: "tool_call",
+      callId: "c-a",
       name: "send_to_agent",
-      args: { target: "t1", message: "hi" },
-      status: "done",
-      summary: "sent to t1",
-      result: { ok: true, pane_id: "t1", label: "api Claude", sent: "hi" },
+      args: { target: "t1", message: "run test" },
+      status: "running",
     });
-    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t2", message: "hi" }, status: "running" });
     created[0]!.emit({
       type: "tool_call",
+      callId: "c-b",
       name: "send_to_agent",
-      args: { target: "t2", message: "hi" },
+      args: { target: "web Claude", message: "run test" },
+      status: "running",
+    });
+    created[0]!.emit({
+      type: "tool_call",
+      callId: "c-a",
+      name: "send_to_agent",
+      args: { target: "t1", message: "run test" },
+      status: "done",
+      summary: "sent to api Claude",
+      result: { ok: true, pane_id: "t1", label: "api Claude", sent: "run test" },
+    });
+    created[0]!.emit({
+      type: "tool_call",
+      callId: "c-b",
+      name: "send_to_agent",
+      args: { target: "web Claude", message: "run test" },
       status: "error",
-      summary: "target not found: t2",
+      summary: "target not found: web Claude",
       result: { ok: false, reason: "not_found" },
     });
-    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t3", message: "hi" }, status: "running" });
+    await Bun.sleep(10);
+
+    const receipts = tab.messages.filter((m) => m.type === "send_receipt");
+    expect(receipts.length).toBe(1);
+    const receipt = receipts[0]!;
+    expect(receipt.type).toBe("send_receipt");
+    if (receipt.type === "send_receipt") {
+      expect(receipt.spokenText).toBe("已发到 api Claude；发到 web Claude 失败，找不到目标");
+      expect(receipt.items).toEqual([
+        {
+          callId: "c-a",
+          target: "t1",
+          paneId: "t1",
+          label: "api Claude",
+          message: "run test",
+          ok: true,
+        },
+        {
+          callId: "c-b",
+          target: "web Claude",
+          label: "web Claude",
+          message: "run test",
+          ok: false,
+          reason: "not_found",
+        },
+      ]);
+    }
+    expect(ttsCalls).toEqual(["已发到 api Claude；发到 web Claude 失败，找不到目标"]);
+
+    // Pure formatter check for two targets both succeeding: still names each target.
+    expect(
+      formatSendReceiptSpeech([
+        { callId: "1", target: "t1", paneId: "t1", label: "api Claude", ok: true },
+        { callId: "2", target: "t2", paneId: "t2", label: "web Codex", ok: true },
+      ]),
+    ).toBe("已发到 api Claude；已发到 web Codex");
+
+    hub.removeClient(tab);
+  });
+
+  test("send receipts: late tool result after turn_complete and another send matches its original callId", async () => {
+    let clock = 2_000_000;
+    const entries: HistoryEventPayload[] = [];
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({
+      cooldownSec: 0,
+      pendingBriefs: new PendingBriefQueue(20),
+      createBridge: factory,
+      history: { append: (e) => entries.push(e) },
+      now: () => clock,
+      receiptBatchWaitMs: 50,
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    await hub.openLiveForClient(tab);
+
+    // Turn 1 starts a slow non-blocking send_to_agent (call-slow-1), then turn completes before it returns.
     created[0]!.emit({
       type: "tool_call",
+      callId: "call-slow-1",
       name: "send_to_agent",
-      args: { target: "t3", message: "hi" },
-      status: "error",
-      summary: "hc send exited with code 1",
-      result: { ok: false, target: "t3", reason: "hc send exited with code 1" },
+      args: { target: "t4n", message: "检查分支 Release" },
+      status: "running",
     });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "好的，都已经发过去了。" });
     created[0]!.emit({ type: "turn_complete" });
 
-    const warnings = entries.filter((e) => e.type === "warning");
-    expect(warnings.length).toBe(1);
-    const msg = warnings[0] && warnings[0].type === "warning" ? warnings[0].message : "";
-    expect(msg).toContain("t2");
-    expect(msg).toContain("not_found");
-    expect(msg).toContain("t3");
-    expect(msg).toContain("hc send exited with code 1");
-
-    // Retrying the same failed target t2 and succeeding later in the same turn resolves it -> no warning.
-    created[0]!.emit({ type: "transcript", role: "user", text: "重试 t2" });
-    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t2", message: "hi" }, status: "running" });
+    // Turn 2 sends a fast call (call-fast-2) to a different target and completes first.
+    clock += 2_000;
     created[0]!.emit({
       type: "tool_call",
+      callId: "call-fast-2",
       name: "send_to_agent",
-      args: { target: "t2", message: "hi" },
-      status: "error",
-      summary: "temporary error",
-      result: { ok: false, reason: "temporary error" },
+      args: { target: "t4w", message: "检查分支 release" },
+      status: "running",
     });
-    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t2", message: "hi" }, status: "running" });
     created[0]!.emit({
       type: "tool_call",
+      callId: "call-fast-2",
       name: "send_to_agent",
-      args: { target: "t2", message: "hi" },
+      args: { target: "t4w", message: "检查分支 release" },
       status: "done",
-      summary: "sent to t2",
-      result: { ok: true, pane_id: "t2", label: "web Claude", sent: "hi" },
+      summary: "sent to whistle Codex",
+      result: { ok: true, pane_id: "t4w", label: "whistle Codex", sent: "检查分支 release" },
     });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "好的，已经发过去了。" });
     created[0]!.emit({ type: "turn_complete" });
+    await Bun.sleep(10);
 
+    const afterFast = tab.messages.filter((m) => m.type === "send_receipt");
+    expect(afterFast.length).toBe(1);
+    expect(afterFast[0]?.type === "send_receipt" ? afterFast[0].items.map((i) => i.callId) : []).toEqual([
+      "call-fast-2",
+    ]);
+
+    // 10.5 seconds later, the original call-slow-1 finally finishes (even with minimal args echoed back).
+    clock += 10_500;
+    created[0]!.emit({
+      type: "tool_call",
+      callId: "call-slow-1",
+      name: "send_to_agent",
+      args: {},
+      status: "done",
+      summary: "sent to daily-work Claude",
+      result: { ok: true, pane_id: "t4n", label: "daily-work Claude" },
+    });
+    await Bun.sleep(10);
+
+    const allReceipts = tab.messages.filter((m) => m.type === "send_receipt");
+    expect(allReceipts.length).toBe(2);
+    const lateReceipt = allReceipts[1]!;
+    expect(lateReceipt.type).toBe("send_receipt");
+    if (lateReceipt.type === "send_receipt") {
+      expect(lateReceipt.spokenText).toBe("已发到 daily-work Claude");
+      expect(lateReceipt.items).toEqual([
+        {
+          callId: "call-slow-1",
+          target: "t4n",
+          paneId: "t4n",
+          label: "daily-work Claude",
+          message: "检查分支 Release",
+          ok: true,
+        },
+      ]);
+    }
+
+    const histReceipts = entries.filter((e) => e.type === "send_receipt");
+    expect(histReceipts.length).toBe(2);
+    expect(histReceipts[1]?.type === "send_receipt" ? histReceipts[1].items[0]?.callId : null).toBe("call-slow-1");
+    expect(entries.filter((e) => e.type === "warning").length).toBe(0);
+
+    hub.removeClient(tab);
+  });
+
+  test("zero-call fallback: warns aloud '这条没有发出' and writes history warning when user approves a clear proposal without send_to_agent", async () => {
+    let clock = 5_000_000;
+    const entries: HistoryEventPayload[] = [];
+    const ttsCalls: string[] = [];
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({
+      cooldownSec: 0,
+      pendingBriefs: new PendingBriefQueue(20),
+      createBridge: factory,
+      history: { append: (e) => entries.push(e) },
+      now: () => clock,
+      synthesizeSpeech: async (text) => {
+        ttsCalls.push(text);
+        return { data: "WARN_PCM", mimeType: "audio/pcm;rate=24000" };
+      },
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    await hub.openLiveForClient(tab);
+
+    // 1. Real history-2026-12-07.jsonl lines 51-55: Live decision brief -> user says "好的。" -> model pushes back with ZERO send_to_agent calls.
+    hub.deliverBrief(
+      makeBrief("t4n", "daily-work Claude 核实了 bug，建议追加给 Gemini 修。", {
+        label: "daily-work Claude",
+        status: "done",
+        decision: "是否把补充的 B1、B2 修复提示词贴给 Gemini 一起修改。",
+        timestamp: clock,
+      }),
+    );
+    created[0]!.emit({
+      type: "transcript",
+      role: "assistant",
+      text: "Claude 确认了刚才的 bug，建议一起追加给 Gemini 修复。",
+    });
+    created[0]!.emit({ type: "turn_complete" });
+    expect(entries.filter((e) => e.type === "warning").length).toBe(0);
+
+    clock += 4_000;
+    created[0]!.emit({ type: "transcript", role: "user", text: "好的。" });
+    created[0]!.emit({
+      type: "transcript",
+      role: "assistant",
+      text: "那请把这套补充提示词发送给 Gemini，一并完成修复。",
+    });
+    created[0]!.emit({ type: "turn_complete" });
+    await Bun.sleep(10);
+
+    const histWarnings1 = entries.filter((e) => e.type === "warning");
+    expect(histWarnings1.length).toBe(1);
+    expect(histWarnings1[0]).toMatchObject({
+      type: "warning",
+      kind: "pending_send_not_dispatched",
+    });
+    if (histWarnings1[0]?.type === "warning") {
+      expect(histWarnings1[0].message).toContain("这条没有发出");
+      expect(histWarnings1[0].details?.["paneId"]).toBe("t4n");
+      expect(histWarnings1[0].details?.["userText"]).toBe("好的。");
+    }
+
+    const uiWarnings1 = tab.messages.filter((m) => m.type === "warning");
+    expect(uiWarnings1.length).toBe(1);
+    expect(uiWarnings1[0]).toMatchObject({
+      type: "warning",
+      kind: "pending_send_not_dispatched",
+      spokenText: "这条没有发出",
+      audio: { data: "WARN_PCM", mimeType: "audio/pcm;rate=24000" },
+    });
+    expect(ttsCalls).toEqual(["这条没有发出"]);
+
+    // 2. Open conversation without an active proposal: saying "好的。" must NOT falsely warn.
+    clock += 3_000;
+    created[0]!.emit({ type: "transcript", role: "user", text: "好的。" });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "随时待命。" });
+    created[0]!.emit({ type: "turn_complete" });
+    await Bun.sleep(10);
     expect(entries.filter((e) => e.type === "warning").length).toBe(1);
+
+    // 3. Sleep phrase ("好的，退一下吧。", real line 71) even with an active proposal must NOT warn.
+    hub.deliverBrief(
+      makeBrief("t4n", "需要确认下一步", {
+        label: "daily-work Claude",
+        status: "blocked",
+        decision: "是否合并分支？",
+        timestamp: clock,
+      }),
+    );
+    created[0]!.emit({ type: "transcript", role: "user", text: "好的，退一下吧。" });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "好的，这就休息。" });
+    created[0]!.emit({ type: "turn_complete" });
+    await Bun.sleep(10);
+    expect(entries.filter((e) => e.type === "warning").length).toBe(1);
+
+    // 4. User approves and model DOES call send_to_agent -> no warning, emits normal send_receipt instead.
+    created[0]!.emit({ type: "transcript", role: "user", text: "去修改。" });
+    created[0]!.emit({
+      type: "tool_call",
+      callId: "call-ok-after-approve",
+      name: "send_to_agent",
+      args: { target: "t4n", message: "同意合并分支" },
+      status: "running",
+    });
+    created[0]!.emit({
+      type: "tool_call",
+      callId: "call-ok-after-approve",
+      name: "send_to_agent",
+      args: { target: "t4n", message: "同意合并分支" },
+      status: "done",
+      summary: "sent to daily-work Claude",
+      result: { ok: true, pane_id: "t4n", label: "daily-work Claude", sent: "同意合并分支" },
+    });
+    created[0]!.emit({ type: "turn_complete" });
+    await Bun.sleep(10);
+    expect(entries.filter((e) => e.type === "warning").length).toBe(1);
+    expect(tab.messages.filter((m) => m.type === "send_receipt").length).toBe(1);
+
+    // 5. Standby TTS decision brief -> wake Live -> user says "去修改。" (real lines 20-23) with zero calls -> warns!
+    hub.enterStandby(tab, "test");
+    tab.data.armed = true;
+    tab.data.voiceMode = "standby";
+    clock += 5_000;
+    await hub.speakBriefsToClient(tab, [
+      makeBrief("t4n", "建议先把 6 个问题修完再合并。", {
+        label: "daily-work Claude",
+        status: "done",
+        decision: "是否同意先修复这 3 个高危和 3 个中危问题，再合并分支？",
+        timestamp: clock,
+      }),
+    ]);
+    await hub.openLiveForClient(tab);
+    created[1]!.emit({ type: "transcript", role: "user", text: "去修改。" });
+    created[1]!.emit({ type: "transcript", role: "assistant", text: "没问题，我这就让 Gemini 接手。" });
+    created[1]!.emit({ type: "turn_complete" });
+    await Bun.sleep(10);
+    expect(entries.filter((e) => e.type === "warning").length).toBe(2);
+
+    // Pure classifier sanity checks
+    expect(classifyProposalResponse("好的。")).toBe("approve");
+    expect(classifyProposalResponse("去修改。")).toBe("approve");
+    expect(classifyProposalResponse("好的，退一下吧。")).toBe("other");
+    expect(classifyProposalResponse("算了，不用发了。")).toBe("reject");
+    expect(classifyProposalResponse("好，但是为什么报错？")).toBe("other");
+
     hub.removeClient(tab);
   });
 
@@ -998,279 +1268,6 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
     } finally {
       app.stop();
     }
-  });
-
-  test("B1: warns with promise-specific wording when model promises action ('我这就让...') without calling send_to_agent", async () => {
-    const entries: HistoryEventPayload[] = [];
-    const history: HistoryWriter = { append: (entry) => entries.push(entry) };
-    const { factory, created } = createControllableBridgeFactory();
-    const hub = new VoiceCoordinator({
-      cooldownSec: 0,
-      pendingBriefs: new PendingBriefQueue(20),
-      createBridge: factory,
-      history,
-    });
-
-    const tab = makeClient();
-    hub.addClient(tab);
-    await hub.openLiveForClient(tab);
-
-    // Real session dialogue sample (11:11:57-11:12:03): user agrees to proposal, model promises without tool call.
-    created[0]!.emit({ type: "transcript", role: "user", text: "去修改" });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "我这就让 Gemini 接手，把这个问题修好。" });
-    created[0]!.emit({ type: "turn_complete" });
-
-    const promiseWarnings = entries.filter((e) => e.type === "warning");
-    expect(promiseWarnings.length).toBe(1);
-    const promiseMsg = promiseWarnings[0] && promiseWarnings[0].type === "warning" ? promiseWarnings[0].message : "";
-    expect(promiseMsg).toContain("许诺");
-    expect(promiseMsg).not.toContain("表示已发送");
-
-    // Contrast with completion claim wording ("已完成"/"已发送")
-    created[0]!.emit({ type: "transcript", role: "user", text: "发了吗" });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "指令已发送。" });
-    created[0]!.emit({ type: "turn_complete" });
-
-    const allWarnings = entries.filter((e) => e.type === "warning");
-    expect(allWarnings.length).toBe(2);
-    const completedMsg = allWarnings[1] && allWarnings[1].type === "warning" ? allWarnings[1].message : "";
-    expect(completedMsg).toContain("已发送");
-    expect(completedMsg).not.toContain("许诺");
-
-    // English promise phrase also triggers promise warning
-    created[0]!.emit({ type: "transcript", role: "user", text: "tell codex to run lint" });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "Sure, I'll send that to Codex right away." });
-    created[0]!.emit({ type: "turn_complete" });
-    expect(entries.filter((e) => e.type === "warning").length).toBe(3);
-
-    hub.removeClient(tab);
-  });
-
-  test("B2: cross-turn confirmation only offsets a specific unconfirmed send with no intervening user request", async () => {
-    let clock = 1_000_000;
-    const entries: HistoryEventPayload[] = [];
-    const history: HistoryWriter = { append: (entry) => entries.push(entry) };
-    const { factory, created } = createControllableBridgeFactory();
-    const hub = new VoiceCoordinator({
-      cooldownSec: 0,
-      pendingBriefs: new PendingBriefQueue(20),
-      createBridge: factory,
-      history,
-      now: () => clock,
-    });
-
-    const tab = makeClient();
-    hub.addClient(tab);
-    await hub.openLiveForClient(tab);
-
-    // 1. Real log (20:12:30.394 -> 20:12:40.851, 10.457s): send succeeds in Turn 1, confirmation lands in Turn 2.
-    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t4n", message: "请修复 6 个问题" }, status: "running" });
-    created[0]!.emit({
-      type: "tool_call",
-      name: "send_to_agent",
-      args: { target: "t4n", message: "请修复 6 个问题" },
-      status: "done",
-      summary: "sent to daily-work Claude",
-      result: { ok: true, pane_id: "t4n", label: "daily-work Claude", sent: "请修复 6 个问题" },
-    });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "那 3 个高危及 3 个中危问题发送修复指令。" });
-    created[0]!.emit({ type: "turn_complete" });
-
-    clock += 10_457;
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "指令已发送，正在让 agent 修复那 3 个高危和 3 个中危问题。" });
-    created[0]!.emit({ type: "turn_complete" });
-    expect(entries.filter((e) => e.type === "warning").length).toBe(0);
-
-    // 2. Once confirmed, the same old send CANNOT offset another unbacked claim even within 30s.
-    clock += 2_000;
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "已经发过去了。" });
-    created[0]!.emit({ type: "turn_complete" });
-    expect(entries.filter((e) => e.type === "warning").length).toBe(1);
-
-    // 3. A succeeds, then user issues a NEW request for B -> old A success must NOT offset B without tool call.
-    clock += 1_000;
-    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t4n", message: "任务 A" }, status: "running" });
-    created[0]!.emit({
-      type: "tool_call",
-      name: "send_to_agent",
-      args: { target: "t4n", message: "任务 A" },
-      status: "done",
-      summary: "sent to daily-work Claude",
-      result: { ok: true, pane_id: "t4n", label: "daily-work Claude", sent: "任务 A" },
-    });
-    created[0]!.emit({ type: "turn_complete" });
-
-    clock += 3_000;
-    created[0]!.emit({ type: "transcript", role: "user", text: "再给 B 发一个任务" });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "B 已发送。" });
-    created[0]!.emit({ type: "turn_complete" });
-    expect(entries.filter((e) => e.type === "warning").length).toBe(2);
-
-    // 4. A succeeds -> user requests B -> B fails in Turn N -> confirmation split into Turn N+1 -> MUST warn.
-    clock += 1_000;
-    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t4n", message: "任务 A2" }, status: "running" });
-    created[0]!.emit({
-      type: "tool_call",
-      name: "send_to_agent",
-      args: { target: "t4n", message: "任务 A2" },
-      status: "done",
-      summary: "sent to daily-work Claude",
-      result: { ok: true, pane_id: "t4n", label: "daily-work Claude", sent: "任务 A2" },
-    });
-    created[0]!.emit({ type: "turn_complete" });
-
-    clock += 2_000;
-    created[0]!.emit({ type: "transcript", role: "user", text: "给 t4w 发个检查" });
-    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t4w", message: "check" }, status: "running" });
-    created[0]!.emit({
-      type: "tool_call",
-      name: "send_to_agent",
-      args: { target: "t4w", message: "check" },
-      status: "error",
-      summary: "hc send exited with code 1",
-      result: { ok: false, target: "t4w", reason: "hc send exited with code 1" },
-    });
-    created[0]!.emit({ type: "turn_complete" });
-
-    clock += 2_000;
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "已经发给 t4w 了。" });
-    created[0]!.emit({ type: "turn_complete" });
-    expect(entries.filter((e) => e.type === "warning").length).toBe(3);
-
-    // 5. A succeeds (no claim) -> next turn model promises a new action -> promise is NOT offset by prior send.
-    clock += 1_000;
-    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t4n", message: "任务 A3" }, status: "running" });
-    created[0]!.emit({
-      type: "tool_call",
-      name: "send_to_agent",
-      args: { target: "t4n", message: "任务 A3" },
-      status: "done",
-      summary: "sent to daily-work Claude",
-      result: { ok: true, pane_id: "t4n", label: "daily-work Claude", sent: "任务 A3" },
-    });
-    created[0]!.emit({ type: "turn_complete" });
-
-    clock += 2_000;
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "我这就让 t4w 也去改一下。" });
-    created[0]!.emit({ type: "turn_complete" });
-    expect(entries.filter((e) => e.type === "warning").length).toBe(4);
-
-    hub.removeClient(tab);
-  });
-
-  test("H3 (review2): groups by resolved pane+message, allows honest per-clause failure reports, and warns on claim-before-send", async () => {
-    const entries: HistoryEventPayload[] = [];
-    const history: HistoryWriter = { append: (entry) => entries.push(entry) };
-    const { factory, created } = createControllableBridgeFactory();
-    const hub = new VoiceCoordinator({
-      cooldownSec: 0,
-      pendingBriefs: new PendingBriefQueue(20),
-      createBridge: factory,
-      history,
-    });
-
-    const tab = makeClient();
-    hub.addClient(tab);
-    await hub.openLiveForClient(tab);
-
-    // 1. Same pane, two DIFFERENT messages: cmd1 fails, cmd2 succeeds -> claiming both sent MUST warn.
-    created[0]!.emit({ type: "transcript", role: "user", text: "给 t1 发两条指令" });
-    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t1", message: "cmd1" }, status: "running" });
-    created[0]!.emit({
-      type: "tool_call",
-      name: "send_to_agent",
-      args: { target: "t1", message: "cmd1" },
-      status: "error",
-      summary: "hc send exited with code 1",
-      result: { ok: false, target: "t1", reason: "hc send exited with code 1" },
-    });
-    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t1", message: "cmd2" }, status: "running" });
-    created[0]!.emit({
-      type: "tool_call",
-      name: "send_to_agent",
-      args: { target: "t1", message: "cmd2" },
-      status: "done",
-      summary: "sent to api Claude",
-      result: { ok: true, pane_id: "t1", label: "api Claude", sent: "cmd2" },
-    });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "两条都已发送。" });
-    created[0]!.emit({ type: "turn_complete" });
-    expect(entries.filter((e) => e.type === "warning").length).toBe(1);
-
-    // 2. Retrying the SAME message by pane_id after failing by name resolves the failure -> 0 new warnings.
-    created[0]!.emit({ type: "transcript", role: "user", text: "给 daily-work Claude 跑 lint" });
-    created[0]!.emit({
-      type: "tool_call",
-      name: "send_to_agent",
-      args: { target: "daily-work Claude", message: "run lint" },
-      status: "running",
-    });
-    created[0]!.emit({
-      type: "tool_call",
-      name: "send_to_agent",
-      args: { target: "daily-work Claude", message: "run lint" },
-      status: "error",
-      summary: "temporary error",
-      result: { ok: false, target: "daily-work Claude", reason: "temporary error" },
-    });
-    created[0]!.emit({
-      type: "tool_call",
-      name: "send_to_agent",
-      args: { target: "t4n", message: "run lint" },
-      status: "running",
-    });
-    created[0]!.emit({
-      type: "tool_call",
-      name: "send_to_agent",
-      args: { target: "t4n", message: "run lint" },
-      status: "done",
-      summary: "sent to daily-work Claude",
-      result: { ok: true, pane_id: "t4n", label: "daily-work Claude", sent: "run lint" },
-    });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "已经发给 daily-work Claude 了。" });
-    created[0]!.emit({ type: "turn_complete" });
-    expect(entries.filter((e) => e.type === "warning").length).toBe(1);
-
-    // 3. Honest per-clause failure report ('A 已发送，B 找不到') -> 0 new warnings.
-    created[0]!.emit({ type: "transcript", role: "user", text: "给 A 和 B 发测试" });
-    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "A", message: "test" }, status: "running" });
-    created[0]!.emit({
-      type: "tool_call",
-      name: "send_to_agent",
-      args: { target: "A", message: "test" },
-      status: "done",
-      summary: "sent to A",
-      result: { ok: true, pane_id: "t1", label: "A", sent: "test" },
-    });
-    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "B", message: "test" }, status: "running" });
-    created[0]!.emit({
-      type: "tool_call",
-      name: "send_to_agent",
-      args: { target: "B", message: "test" },
-      status: "error",
-      summary: "target not found: B",
-      result: { ok: false, reason: "not_found" },
-    });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "A 已发送，B 找不到。" });
-    created[0]!.emit({ type: "turn_complete" });
-    expect(entries.filter((e) => e.type === "warning").length).toBe(1);
-
-    // 4. Premature completion claim BEFORE send_to_agent succeeds -> MUST warn.
-    created[0]!.emit({ type: "transcript", role: "user", text: "发给 t1" });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "指令已发送。" });
-    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t1", message: "run" }, status: "running" });
-    created[0]!.emit({
-      type: "tool_call",
-      name: "send_to_agent",
-      args: { target: "t1", message: "run" },
-      status: "done",
-      summary: "sent to t1",
-      result: { ok: true, pane_id: "t1", label: "api Claude", sent: "run" },
-    });
-    created[0]!.emit({ type: "turn_complete" });
-    expect(entries.filter((e) => e.type === "warning").length).toBe(2);
-
-    hub.removeClient(tab);
   });
 
   test("M3 (review2): preserves spoken decision brief in Live seed context and evicts expired (>2h) decisions before fresh briefs", async () => {
@@ -1333,37 +1330,82 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
     hub.removeClient(tab);
   });
 
-  test("B1 (review2): catches '我这就把指令转给它' while NOT false-warning on query promises like '我这就去看一下进度'", async () => {
-    const entries: HistoryEventPayload[] = [];
-    const history: HistoryWriter = { append: (entry) => entries.push(entry) };
+  test("M3 (review3): decision brief queued for 11 minutes retains Live seed context after playback, and expired decisions do not evict fresh briefs", async () => {
+    let clock = 100_000_000;
+    const queue = new PendingBriefQueue(20, () => clock);
     const { factory, created } = createControllableBridgeFactory();
     const hub = new VoiceCoordinator({
-      cooldownSec: 0,
-      pendingBriefs: new PendingBriefQueue(20),
+      cooldownSec: 25,
+      pendingBriefs: queue,
       createBridge: factory,
-      history,
+      now: () => clock,
+      synthesizeSpeech: async () => ({ data: "AUDIO", mimeType: "audio/pcm;rate=24000" }),
     });
 
+    // (a) Decision brief is generated while no client is in standby -> queued for 11 minutes.
+    const queuedDecision = makeBrief("t4n", "是否合并 PR？", {
+      label: "daily-work Claude",
+      status: "blocked",
+      decision: "是否合并 PR？",
+      timestamp: clock,
+    });
+    hub.deliverBrief(queuedDecision);
+    expect(queue.size()).toBe(1);
+
+    // User returns 11 minutes later and arms standby -> queued decision is played via TTS.
+    clock += 11 * 60 * 1000;
     const tab = makeClient();
     hub.addClient(tab);
+    tab.data.armed = true;
+    tab.data.voiceMode = "standby";
+    hub.deliverPendingBriefsViaTts(tab);
+    await Bun.sleep(10);
+
+    const speakMsg = tab.messages.find((m) => m.type === "speak_brief");
+    expect(speakMsg?.type).toBe("speak_brief");
+    const speakId = speakMsg && speakMsg.type === "speak_brief" ? speakMsg.speakId : 0;
+
+    // Playback completes 5 seconds later, and user immediately opens Live 5 seconds after that.
+    clock += 5_000;
+    hub.handleBriefTtsDone(tab, speakId);
+    clock += 5_000;
     await hub.openLiveForClient(tab);
 
-    // 1. Delegation promise with '把...转给' MUST warn.
-    created[0]!.emit({ type: "transcript", role: "user", text: "去修一下" });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "我这就把指令转给它。" });
-    created[0]!.emit({ type: "turn_complete" });
-    expect(entries.filter((e) => e.type === "warning").length).toBe(1);
+    expect(created.length).toBe(1);
+    const seeded1 = created[0]!.seededContexts.flat();
+    expect(seeded1.length).toBe(1);
+    expect(seeded1[0]?.decision).toBe("是否合并 PR？");
 
-    // 2. Read/query promise ('我这就去看一下进度') and sleep ('好的，这就休息') MUST NOT warn.
-    created[0]!.emit({ type: "transcript", role: "user", text: "看看进度" });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "我这就去看一下进度。" });
-    created[0]!.emit({ type: "turn_complete" });
+    // (b) 5 decision briefs spoken at t0, then 11 minutes later 1 fresh non-decision brief is spoken ->
+    // the 5 expired decisions must be pruned first instead of evicting the fresh brief.
+    hub.enterStandby(tab, "test");
+    tab.data.armed = true;
+    tab.data.voiceMode = "standby";
+    for (let i = 0; i < 5; i++) {
+      await hub.speakBriefsToClient(tab, [
+        makeBrief("t4n", `旧决定 ${i}`, {
+          status: "blocked",
+          decision: `旧决定 ${i}`,
+          timestamp: clock,
+        }),
+      ]);
+      hub.handleBriefTtsDone(tab, tab.data.activeSpeakId);
+    }
 
-    created[0]!.emit({ type: "transcript", role: "user", text: "好了，退一下吧" });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "好的，这就休息。" });
-    created[0]!.emit({ type: "turn_complete" });
+    clock += 11 * 60 * 1000;
+    const freshUpdate = makeBrief("t4n", "最新进展已完成", {
+      status: "done",
+      decision: null,
+      timestamp: clock,
+    });
+    await hub.speakBriefsToClient(tab, [freshUpdate]);
+    hub.handleBriefTtsDone(tab, tab.data.activeSpeakId);
 
-    expect(entries.filter((e) => e.type === "warning").length).toBe(1);
+    clock += 5_000;
+    await hub.openLiveForClient(tab);
+    expect(created.length).toBe(2);
+    const seeded2 = created[1]!.seededContexts.flat();
+    expect(seeded2.map((b) => b.spoken)).toEqual(["最新进展已完成"]);
 
     hub.removeClient(tab);
   });

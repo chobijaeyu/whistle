@@ -835,6 +835,31 @@
       line-height: 1.45;
       white-space: pre-wrap;
     }
+    .receipt-banner {
+      max-width: 780px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 8px 12px;
+      border-radius: var(--radius-sm);
+      font-size: 12.5px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+    }
+    .receipt-banner.ok {
+      background: var(--green-soft);
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      color: #a7f3d0;
+    }
+    .receipt-banner.error {
+      background: var(--red-soft);
+      border: 1px solid rgba(244, 63, 94, 0.38);
+      color: #fecdd3;
+    }
+    .receipt-banner.mixed {
+      background: var(--amber-soft);
+      border: 1px solid rgba(245, 158, 11, 0.42);
+      color: #fde68a;
+    }
 
     /* Bottom Fixed Voice & Input Dock */
     .dock {
@@ -1239,6 +1264,7 @@
       callPhase: "idle", // "idle" | "standby" | "connecting" | "live"
       voiceMode: "idle", // server voice_state: "idle" | "standby" | "active" | "cooldown"
       briefSpeaking: false,
+      receiptSpeaking: false,
       briefListening: false,
       briefListenDeadlinePerf: null,
       cooldownEndsAt: null,
@@ -1280,6 +1306,14 @@
     let briefListenTicker = null;
     let briefListenLoudFrames = 0;
     let briefAudioSource = null;
+    let briefUsingSpeechSynthesis = false;
+    let receiptTtsToken = 0;
+    let receiptAudioSource = null;
+    let receiptUsingSpeechSynthesis = false;
+    let receiptQueue = [];
+    let deferredModelAudio = [];
+    let modelTurnSpeaking = false;
+    let modelSpeechIdleTimer = null;
     let deferredListenSpeakId = null;
     let deferredListenWindowMs = 5000;
     let preRollFrames = [];
@@ -1522,12 +1556,13 @@
     function upsertToolCall(msg) {
       hideWelcome();
       const stick = isNearBottom();
-      const key = `${msg.name}:${JSON.stringify(msg.args || {})}`;
+      const key = msg.callId || `${msg.name}:${JSON.stringify(msg.args || {})}`;
       let entry = runningTools.get(key);
 
       if (!entry) {
         const wrap = document.createElement("div");
         wrap.className = "tool-wrap";
+        if (msg.callId) wrap.dataset.callId = String(msg.callId);
         const details = document.createElement("details");
         details.className = "tool-chip";
 
@@ -1578,6 +1613,24 @@
       const div = document.createElement("div");
       div.className = "warning-banner";
       div.textContent = `⚠ ${message}`;
+      el.stream.appendChild(div);
+      scrollStream(stick);
+    }
+
+    function appendSendReceipt(msg) {
+      hideWelcome();
+      const stick = isNearBottom();
+      const items = Array.isArray(msg.items) ? msg.items : [];
+      const allOk = items.length > 0 && items.every((i) => i.ok);
+      const anyOk = items.some((i) => i.ok);
+      const statusClass = allOk ? "ok" : anyOk ? "mixed" : "error";
+      const prefix = allOk ? "✓" : anyOk ? "⚠" : "!";
+      const div = document.createElement("div");
+      div.className = `receipt-banner ${statusClass}`;
+      if (msg.receiptId !== undefined) div.dataset.receiptId = String(msg.receiptId);
+      const callIds = items.map((i) => i.callId).filter(Boolean);
+      if (callIds.length > 0) div.dataset.callIds = callIds.join(",");
+      div.textContent = `${prefix} ${msg.spokenText || ""}`.trim();
       el.stream.appendChild(div);
       scrollStream(stick);
     }
@@ -1745,7 +1798,21 @@
       return playCtx;
     }
 
+    function clearModelSpeechIdleTimer() {
+      if (modelSpeechIdleTimer) {
+        clearTimeout(modelSpeechIdleTimer);
+        modelSpeechIdleTimer = null;
+      }
+    }
+
+    function isModelSpeechBusy() {
+      return state.aiSpeaking || activeSources.length > 0 || modelTurnSpeaking;
+    }
+
     function flushPlayback() {
+      clearModelSpeechIdleTimer();
+      modelTurnSpeaking = false;
+      deferredModelAudio = [];
       for (const src of activeSources) {
         try { src.stop(); } catch {}
       }
@@ -1755,9 +1822,14 @@
         state.aiSpeaking = false;
         renderChrome();
       }
+      drainReceiptQueue();
     }
 
     function playPcm24k(base64) {
+      if (state.receiptSpeaking) {
+        deferredModelAudio.push(base64);
+        return;
+      }
       const ctx = ensurePlayCtx();
       if (ctx.state === "suspended") void ctx.resume();
       const pcm = base64ToInt16(base64);
@@ -1783,9 +1855,12 @@
 
       src.onended = () => {
         activeSources = activeSources.filter((s) => s !== src);
-        if (activeSources.length === 0 && state.aiSpeaking) {
-          state.aiSpeaking = false;
-          renderChrome();
+        if (activeSources.length === 0) {
+          if (state.aiSpeaking) {
+            state.aiSpeaking = false;
+            renderChrome();
+          }
+          drainReceiptQueue();
         }
       };
     }
@@ -1807,6 +1882,19 @@
       return bytes.buffer;
     }
 
+    async function decodeTtsAudioBuffer(ctx, audio) {
+      if (isPcmMime(audio.mimeType)) {
+        const pcm = base64ToInt16(audio.data);
+        const float32 = new Float32Array(pcm.length);
+        for (let i = 0; i < pcm.length; i++) float32[i] = pcm[i] / 32768;
+        const audioBuffer = ctx.createBuffer(1, float32.length, parseSampleRate(audio.mimeType));
+        audioBuffer.copyToChannel(float32, 0);
+        return audioBuffer;
+      }
+      const rawBuf = base64ToArrayBuffer(audio.data);
+      return ctx.decodeAudioData(rawBuf);
+    }
+
     function stopBriefTts() {
       briefTtsToken += 1;
       deferredListenSpeakId = null;
@@ -1815,11 +1903,31 @@
         briefAudioSource = null;
         try { src.onended = null; src.stop(); } catch {}
       }
-      if (typeof speechSynthesis !== "undefined" && typeof speechSynthesis.cancel === "function") {
+      if (briefUsingSpeechSynthesis && typeof speechSynthesis !== "undefined" && typeof speechSynthesis.cancel === "function") {
         try { speechSynthesis.cancel(); } catch {}
       }
+      briefUsingSpeechSynthesis = false;
       if (state.briefSpeaking) {
         state.briefSpeaking = false;
+      }
+    }
+
+    function stopReceiptTts() {
+      receiptTtsToken += 1;
+      receiptQueue = [];
+      clearModelSpeechIdleTimer();
+      if (receiptAudioSource) {
+        const src = receiptAudioSource;
+        receiptAudioSource = null;
+        try { src.onended = null; src.stop(); } catch {}
+      }
+      if (receiptUsingSpeechSynthesis && typeof speechSynthesis !== "undefined" && typeof speechSynthesis.cancel === "function") {
+        try { speechSynthesis.cancel(); } catch {}
+      }
+      receiptUsingSpeechSynthesis = false;
+      if (state.receiptSpeaking) {
+        state.receiptSpeaking = false;
+        renderChrome();
       }
     }
 
@@ -1835,7 +1943,7 @@
       }
     }
 
-    function speakWithSpeechSynthesis(text, token, onDone) {
+    function speakWithSpeechSynthesis(text, isStillCurrent, onFlagChange, onDone) {
       if (typeof speechSynthesis === "undefined" || typeof SpeechSynthesisUtterance === "undefined" || !text) {
         onDone();
         return;
@@ -1845,40 +1953,34 @@
         const utt = new SpeechSynthesisUtterance(text);
         utt.lang = state.language || "zh-CN";
         utt.rate = state.playbackRate || 1.0;
+        onFlagChange(true);
         let settled = false;
         const finish = () => {
           if (settled) return;
           settled = true;
-          if (token === briefTtsToken) onDone();
+          onFlagChange(false);
+          if (isStillCurrent()) onDone();
         };
         utt.onend = finish;
         utt.onerror = finish;
         speechSynthesis.speak(utt);
       } catch {
+        onFlagChange(false);
         onDone();
       }
     }
 
     async function playBriefAudio(audio, fallbackText, token, onDone) {
+      const isCurrent = () => token === briefTtsToken;
       if (!audio || !audio.data) {
-        speakWithSpeechSynthesis(fallbackText, token, onDone);
+        speakWithSpeechSynthesis(fallbackText, isCurrent, (v) => { briefUsingSpeechSynthesis = v; }, onDone);
         return;
       }
       try {
         const ctx = ensurePlayCtx();
         if (ctx.state === "suspended") void ctx.resume();
-        let audioBuffer;
-        if (isPcmMime(audio.mimeType)) {
-          const pcm = base64ToInt16(audio.data);
-          const float32 = new Float32Array(pcm.length);
-          for (let i = 0; i < pcm.length; i++) float32[i] = pcm[i] / 32768;
-          audioBuffer = ctx.createBuffer(1, float32.length, parseSampleRate(audio.mimeType));
-          audioBuffer.copyToChannel(float32, 0);
-        } else {
-          const rawBuf = base64ToArrayBuffer(audio.data);
-          audioBuffer = await ctx.decodeAudioData(rawBuf);
-        }
-        if (token !== briefTtsToken) return;
+        const audioBuffer = await decodeTtsAudioBuffer(ctx, audio);
+        if (!isCurrent()) return;
         const src = ctx.createBufferSource();
         src.buffer = audioBuffer;
         src.playbackRate.value = state.playbackRate;
@@ -1886,14 +1988,88 @@
         briefAudioSource = src;
         src.onended = () => {
           if (briefAudioSource === src) briefAudioSource = null;
-          if (token === briefTtsToken) onDone();
+          if (isCurrent()) onDone();
         };
         src.start(ctx.currentTime + 0.01);
       } catch {
-        if (token === briefTtsToken) {
-          speakWithSpeechSynthesis(fallbackText, token, onDone);
+        if (isCurrent()) {
+          speakWithSpeechSynthesis(fallbackText, isCurrent, (v) => { briefUsingSpeechSynthesis = v; }, onDone);
         }
       }
+    }
+
+    async function playReceiptAudio(audio, fallbackText, token, onDone) {
+      const isCurrent = () => token === receiptTtsToken;
+      if (!audio || !audio.data) {
+        speakWithSpeechSynthesis(fallbackText, isCurrent, (v) => { receiptUsingSpeechSynthesis = v; }, onDone);
+        return;
+      }
+      try {
+        const ctx = ensurePlayCtx();
+        if (ctx.state === "suspended") void ctx.resume();
+        const audioBuffer = await decodeTtsAudioBuffer(ctx, audio);
+        if (!isCurrent()) return;
+        const src = ctx.createBufferSource();
+        src.buffer = audioBuffer;
+        src.playbackRate.value = state.playbackRate;
+        src.connect(playAnalyser);
+        receiptAudioSource = src;
+        src.onended = () => {
+          if (receiptAudioSource === src) receiptAudioSource = null;
+          if (isCurrent()) onDone();
+        };
+        src.start(ctx.currentTime + 0.01);
+      } catch {
+        if (isCurrent()) {
+          speakWithSpeechSynthesis(fallbackText, isCurrent, (v) => { receiptUsingSpeechSynthesis = v; }, onDone);
+        }
+      }
+    }
+
+    function drainReceiptQueue() {
+      if (receiptQueue.length === 0) return;
+      if (state.receiptSpeaking || state.briefSpeaking) return;
+      if (isModelSpeechBusy()) {
+        if (modelTurnSpeaking && activeSources.length === 0 && !modelSpeechIdleTimer) {
+          modelSpeechIdleTimer = setTimeout(() => {
+            modelSpeechIdleTimer = null;
+            if (activeSources.length === 0) {
+              modelTurnSpeaking = false;
+              drainReceiptQueue();
+            }
+          }, 600);
+        }
+        return;
+      }
+      clearModelSpeechIdleTimer();
+      const next = receiptQueue.shift();
+      if (!next) return;
+      const token = ++receiptTtsToken;
+      state.receiptSpeaking = true;
+      renderChrome();
+
+      void playReceiptAudio(next.audio, next.text, token, () => {
+        if (token !== receiptTtsToken) return;
+        state.receiptSpeaking = false;
+        receiptAudioSource = null;
+        receiptUsingSpeechSynthesis = false;
+        renderChrome();
+        if (deferredModelAudio.length > 0) {
+          const buffered = deferredModelAudio;
+          deferredModelAudio = [];
+          for (const chunk of buffered) {
+            playPcm24k(chunk);
+          }
+          return;
+        }
+        drainReceiptQueue();
+      });
+    }
+
+    function enqueueReceiptSpeech(text, audio) {
+      if (!text && (!audio || !audio.data)) return;
+      receiptQueue.push({ text: text || "", audio: audio || null });
+      drainReceiptQueue();
     }
 
     async function startBriefListenWindow(token, durationMs) {
@@ -1965,6 +2141,7 @@
         if (token !== briefTtsToken || state.callPhase !== "standby") return;
         state.briefSpeaking = false;
         renderChrome();
+        drainReceiptQueue();
         if (speakId !== null) {
           wsSend({ type: "brief_tts_done", speakId });
         }
@@ -2123,7 +2300,7 @@
       waveCtx.clearRect(0, 0, w, h);
 
       let aiLevel = 0;
-      if ((state.aiSpeaking || state.briefSpeaking) && playAnalyser && playTimeDomain) {
+      if ((state.aiSpeaking || state.briefSpeaking || state.receiptSpeaking) && playAnalyser && playTimeDomain) {
         playAnalyser.getByteTimeDomainData(playTimeDomain);
         let sum = 0;
         for (let i = 0; i < playTimeDomain.length; i++) {
@@ -2269,6 +2446,7 @@
       preRollFrames = [];
       connectingAudioBuffer = [];
       stopBriefTts();
+      stopReceiptTts();
       stopBriefListen(false);
       stopCooldownTicker();
       state.callPhase = "idle";
@@ -2425,13 +2603,18 @@
           hideWelcome();
           renderChrome();
         } else if (msg.type === "audio") {
+          clearModelSpeechIdleTimer();
+          modelTurnSpeaking = true;
           playPcm24k(msg.data);
         } else if (msg.type === "interrupted") {
           flushPlayback();
           lastAssistantBody = null;
         } else if (msg.type === "turn_complete") {
+          clearModelSpeechIdleTimer();
+          modelTurnSpeaking = false;
           lastAssistantBody = null;
           lastUserBody = null;
+          drainReceiptQueue();
         } else if (msg.type === "transcript") {
           if (msg.role === "user") {
             if (!lastUserBody) lastUserBody = appendMessage("user", msg.text);
@@ -2449,8 +2632,14 @@
           else state.activeTools = Math.max(0, state.activeTools - 1);
           upsertToolCall(msg);
           renderChrome();
+        } else if (msg.type === "send_receipt") {
+          appendSendReceipt(msg);
+          enqueueReceiptSpeech(msg.spokenText || "", msg.audio || null);
         } else if (msg.type === "warning") {
           appendWarning(msg.message);
+          if (msg.spokenText || msg.audio) {
+            enqueueReceiptSpeech(msg.spokenText || "", msg.audio || null);
+          }
         } else if (msg.type === "error") {
           appendError(msg.message);
           if (state.callPhase === "connecting") {
@@ -2469,6 +2658,7 @@
         callAttemptId += 1;
         state.wsConnected = false;
         if (state.callPhase !== "idle") disarmLocally(false);
+        else stopReceiptTts();
         renderChrome();
         renderAgents();
         reconnectTimer = setTimeout(() => {

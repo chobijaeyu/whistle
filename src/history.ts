@@ -35,6 +35,21 @@ export type HistoryEventPayload =
       result?: Record<string, unknown>;
     }
   | {
+      type: "send_receipt";
+      receiptId: number;
+      items: Array<{
+        callId: string;
+        target: string;
+        paneId?: string;
+        label: string;
+        message?: string;
+        ok: boolean;
+        reason?: string;
+      }>;
+      spokenText: string;
+      ttsEngine: "gemini" | "browser_fallback";
+    }
+  | {
       type: "warning";
       kind: string;
       message: string;

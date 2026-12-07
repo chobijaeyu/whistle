@@ -365,6 +365,7 @@ describe("LiveBridge session ownership and lifecycle", () => {
     const doneEvent = events.find((e) => e.type === "tool_call" && e.status === "done");
     expect(doneEvent).toEqual({
       type: "tool_call",
+      callId: "call-1",
       name: "send_to_agent",
       args: { target: "t1", message: "run bun test" },
       status: "done",
@@ -380,6 +381,7 @@ describe("LiveBridge session ownership and lifecycle", () => {
     const errEvent = events.find((e) => e.type === "tool_call" && e.status === "error");
     expect(errEvent).toEqual({
       type: "tool_call",
+      callId: "call-2",
       name: "send_to_agent",
       args: { target: "t1", message: "" },
       status: "error",

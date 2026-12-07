@@ -131,7 +131,7 @@ function createBrowserHarness() {
   let tracksStopped = 0;
   let lastWorkletNode: { port: { onmessage: ((ev: { data: { pcm: ArrayBuffer; rms: number } }) => void) | null } } | null =
     null;
-  let lastBufferSource: {
+  type MockBufferSource = {
     buffer: unknown;
     playbackRate: { value: number };
     connect: () => void;
@@ -139,7 +139,9 @@ function createBrowserHarness() {
     stop: () => void;
     stopped: boolean;
     onended: (() => void) | null;
-  } | null = null;
+  };
+  let lastBufferSource: MockBufferSource | null = null;
+  const bufferSources: MockBufferSource[] = [];
   const spokenUtterances: Array<{
     text: string;
     lang: string;
@@ -191,6 +193,7 @@ function createBrowserHarness() {
         onended: null as (() => void) | null,
       };
       lastBufferSource = src;
+      bufferSources.push(src);
       return src;
     };
   }
@@ -316,7 +319,9 @@ function createBrowserHarness() {
         callPhase: string;
         voiceMode: string;
         noiseGate: boolean;
+        aiSpeaking: boolean;
         briefSpeaking: boolean;
+        receiptSpeaking: boolean;
         briefListening: boolean;
       };
     },
@@ -337,6 +342,7 @@ function createBrowserHarness() {
     get bufferSource() {
       return lastBufferSource;
     },
+    bufferSources,
     spokenUtterances,
     get speechSynthesisCancelCount() {
       return speechSynthesisCancelCount;
@@ -858,5 +864,91 @@ describe("public/index.html call startup cancellation and mic lifecycle", () => 
     }
     hGate.receive({ type: "live_ready", model: "gemini-4-live", resumed: false });
     expect(hGate.sentMessages.filter((m) => m.type === "audio").length).toBe(0);
+  });
+
+  test("send_receipt plays during active Live call without overlapping model speech, and defers mid-receipt model audio", async () => {
+    const h = createBrowserHarness();
+
+    // Connect Live call.
+    h.receive({ type: "remote_command", action: "start" });
+    await Bun.sleep(5);
+    h.resolveMic();
+    await Bun.sleep(10);
+    h.receive({ type: "live_ready", model: "gemini-4-live", resumed: false });
+    expect(h.state.callPhase).toBe("live");
+
+    // 1. Model is speaking (audio chunk active).
+    h.receive({ type: "audio", data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" });
+    expect(h.state.aiSpeaking).toBe(true);
+    expect(h.bufferSources.length).toBe(1);
+    const modelSrc1 = h.bufferSources[0]!;
+
+    // Two-target receipt (one ok, one failed) arrives while model is speaking.
+    h.receive({
+      type: "send_receipt",
+      receiptId: 1,
+      items: [
+        { callId: "c-1", target: "t1", paneId: "t1", label: "api Claude", ok: true },
+        { callId: "c-2", target: "web Claude", label: "web Claude", ok: false, reason: "not_found" },
+      ],
+      spokenText: "已发到 api Claude；发到 web Claude 失败，找不到目标",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+
+    // UI banner appears immediately with callIds, while receipt audio WAITS for model to finish!
+    const receiptBanner = h.getEl("stream").children.find((c) => c.className.startsWith("receipt-banner"));
+    expect(receiptBanner).toBeDefined();
+    expect(receiptBanner?.className).toBe("receipt-banner mixed");
+    expect(receiptBanner?.dataset.callIds).toBe("c-1,c-2");
+    expect(receiptBanner?.textContent).toContain("已发到 api Claude；发到 web Claude 失败，找不到目标");
+    expect(h.state.receiptSpeaking).toBe(false);
+    expect(h.bufferSources.length).toBe(1);
+
+    // Even if model chunk 1 ends BEFORE turn_complete, receipt still waits for turn_complete.
+    modelSrc1.onended?.();
+    await Bun.sleep(5);
+    expect(h.state.aiSpeaking).toBe(false);
+    expect(h.state.receiptSpeaking).toBe(false);
+    expect(h.bufferSources.length).toBe(1);
+
+    // Once turn_complete arrives, receipt immediately plays during the active Live call!
+    h.receive({ type: "turn_complete" });
+    await Bun.sleep(5);
+    expect(h.state.receiptSpeaking).toBe(true);
+    expect(h.bufferSources.length).toBe(2);
+    const receiptSrc1 = h.bufferSources[1]!;
+
+    // 2. If model starts sending audio while receipt is still playing, model audio is deferred (no overlap!).
+    h.receive({ type: "audio", data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" });
+    expect(h.state.aiSpeaking).toBe(false);
+    expect(h.bufferSources.length).toBe(2);
+
+    // When receipt finishes, deferred model audio starts playing cleanly.
+    receiptSrc1.onended?.();
+    await Bun.sleep(5);
+    expect(h.state.receiptSpeaking).toBe(false);
+    expect(h.state.aiSpeaking).toBe(true);
+    expect(h.bufferSources.length).toBe(3);
+
+    // Finish deferred model turn, then verify warning with spokenText ('这条没有发出') speaks via speechSynthesis fallback.
+    h.bufferSources[2]!.onended?.();
+    h.receive({ type: "turn_complete" });
+    h.receive({
+      type: "warning",
+      kind: "pending_send_not_dispatched",
+      message: "这条没有发出（目标：daily-work Claude）",
+      spokenText: "这条没有发出",
+      audio: null,
+    });
+    await Bun.sleep(5);
+
+    const warnBanner = h.getEl("stream").children.find((c) => c.className === "warning-banner");
+    expect(warnBanner?.textContent).toContain("这条没有发出");
+    expect(h.state.receiptSpeaking).toBe(true);
+    expect(h.spokenUtterances.map((u) => u.text)).toEqual(["这条没有发出"]);
+
+    h.spokenUtterances[0]?.onend?.();
+    expect(h.state.receiptSpeaking).toBe(false);
   });
 });
