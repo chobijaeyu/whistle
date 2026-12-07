@@ -1,4 +1,5 @@
 import { createConnection, type Socket } from "node:net";
+import { basename } from "node:path";
 
 export type AgentStatus = "idle" | "working" | "blocked" | "done" | "unknown";
 
@@ -18,6 +19,7 @@ export interface HerdrAgent {
   name: string | null;
   title: string | null;
   cwd: string | null;
+  labels?: Record<string, unknown> | null;
   agent_status: AgentStatus;
   completion_seq: number | null;
   focused: boolean;
@@ -47,6 +49,78 @@ export interface AgentRuntime {
   stop(): void;
 }
 
+export interface AgentCandidate {
+  pane_id: string;
+  label: string;
+  status: AgentStatus;
+  cwd: string | null;
+}
+
+export type ResolveAgentResult =
+  | { kind: "match"; agent: HerdrAgent }
+  | { kind: "not_found" }
+  | { kind: "ambiguous"; candidates: AgentCandidate[] };
+
+export class AgentTargetError extends Error {
+  readonly reason: "not_found" | "ambiguous";
+  readonly target: string;
+  readonly candidates: AgentCandidate[];
+
+  constructor(reason: "not_found" | "ambiguous", target: string, candidates: AgentCandidate[] = []) {
+    const msg =
+      reason === "ambiguous"
+        ? `ambiguous target: ${target} (${candidates.map((c) => `${c.label} [${c.pane_id}]`).join(", ")})`
+        : `target not found: ${target}`;
+    super(msg);
+    this.name = "AgentTargetError";
+    this.reason = reason;
+    this.target = target;
+    this.candidates = candidates;
+  }
+}
+
+function toAgentCandidate(agent: HerdrAgent): AgentCandidate {
+  return {
+    pane_id: agent.pane_id,
+    label: agentLabel(agent),
+    status: agent.agent_status,
+    cwd: agent.cwd,
+  };
+}
+
+/**
+ * Resolves a target string strictly against AI coding agents (excluding plain shells).
+ * Returns a match ONLY when uniquely identified; otherwise returns not_found or ambiguous with candidates.
+ */
+export function resolveAgentTarget(agents: Iterable<HerdrAgent>, rawTarget: string): ResolveAgentResult {
+  const target = rawTarget.trim();
+  if (!target) return { kind: "not_found" };
+  const pool = filterAgentTerminals([...agents]);
+  if (pool.length === 0) return { kind: "not_found" };
+
+  const exactId = pool.filter((a) => a.pane_id === target || a.terminal_id === target);
+  if (exactId.length === 1) return { kind: "match", agent: exactId[0]! };
+  if (exactId.length > 1) return { kind: "ambiguous", candidates: exactId.map(toAgentCandidate) };
+
+  const needle = target.toLowerCase();
+
+  const exactLabel = pool.filter((a) => agentLabel(a).toLowerCase() === needle);
+  if (exactLabel.length === 1) return { kind: "match", agent: exactLabel[0]! };
+  if (exactLabel.length > 1) return { kind: "ambiguous", candidates: exactLabel.map(toAgentCandidate) };
+
+  const fuzzy = pool.filter(
+    (a) =>
+      a.pane_id.toLowerCase().startsWith(needle) ||
+      agentLabel(a).toLowerCase().includes(needle) ||
+      (a.display_agent && a.display_agent.toLowerCase().includes(needle)) ||
+      (a.agent && a.agent.toLowerCase().includes(needle)),
+  );
+  if (fuzzy.length === 1) return { kind: "match", agent: fuzzy[0]! };
+  if (fuzzy.length > 1) return { kind: "ambiguous", candidates: fuzzy.map(toAgentCandidate) };
+
+  return { kind: "not_found" };
+}
+
 export function matchAgent(agents: Map<string, HerdrAgent>, paneOrTarget: string): HerdrAgent | undefined {
   const direct = agents.get(paneOrTarget);
   if (direct) return direct;
@@ -55,9 +129,9 @@ export function matchAgent(agents: Map<string, HerdrAgent>, paneOrTarget: string
     (a) =>
       a.terminal_id === paneOrTarget ||
       a.pane_id.startsWith(paneOrTarget) ||
-      (a.name && a.name.toLowerCase().includes(needle)) ||
-      (a.title && a.title.toLowerCase().includes(needle)) ||
-      (a.display_agent && a.display_agent.toLowerCase().includes(needle)),
+      agentLabel(a).toLowerCase().includes(needle) ||
+      (a.display_agent && a.display_agent.toLowerCase().includes(needle)) ||
+      (a.agent && a.agent.toLowerCase().includes(needle)),
   );
 }
 
@@ -129,10 +203,105 @@ export class AgentStateTracker {
   }
 }
 
-export function agentLabel(agent: HerdrAgent): string {
-  const kind = agent.display_agent ?? agent.agent ?? "agent";
-  const label = agent.name ?? agent.title;
-  return label ? `${kind} (${label})` : `${kind} [${agent.pane_id.slice(0, 6)}]`;
+const AGENT_KIND_MAP: Record<string, string> = {
+  claude: "Claude",
+  claudecode: "Claude",
+  codex: "Codex",
+  codexcli: "Codex",
+  gemini: "Gemini",
+  geminicli: "Gemini",
+  opencode: "OpenCode",
+  aider: "Aider",
+  cursor: "Cursor",
+  cursoragent: "Cursor",
+  amp: "Amp",
+  goose: "Goose",
+};
+
+const PLAIN_SHELL_NAMES = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "fish",
+  "dash",
+  "ash",
+  "ksh",
+  "csh",
+  "tcsh",
+  "nu",
+  "nushell",
+  "pwsh",
+  "powershell",
+  "cmd",
+  "elvish",
+  "xonsh",
+]);
+
+function normalizeTerminalProgramName(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  const base = basename(trimmed.replace(/\\/g, "/"))
+    .replace(/^-+/, "")
+    .replace(/\.exe$/i, "")
+    .toLowerCase();
+  return base || null;
+}
+
+export function isAgentTerminal(agent: Pick<HerdrAgent, "agent" | "display_agent">): boolean {
+  const raw = agent.display_agent ?? agent.agent;
+  const program = normalizeTerminalProgramName(raw);
+  if (!program) return false;
+  return !PLAIN_SHELL_NAMES.has(program);
+}
+
+export function filterAgentTerminals<T extends Pick<HerdrAgent, "agent" | "display_agent">>(agents: T[]): T[] {
+  return agents.filter(isAgentTerminal);
+}
+
+export function formatAgentKind(raw: string | null | undefined): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return "agent";
+  const key = trimmed.toLowerCase().replace(/[\s_-]+/g, "");
+  return AGENT_KIND_MAP[key] ?? trimmed;
+}
+
+function dirNameFromPath(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  const cleaned = trimmed.replace(/\/+$/, "");
+  if (!cleaned) return null;
+  const name = basename(cleaned);
+  return name && name !== "." && name !== "/" ? name : null;
+}
+
+export function extractOvisWorkspace(labels: Record<string, unknown> | null | undefined): string | null {
+  if (!labels || typeof labels !== "object" || Array.isArray(labels)) return null;
+  const direct = labels["ovis.workspace"];
+  if (typeof direct === "string") {
+    const dir = dirNameFromPath(direct);
+    if (dir) return dir;
+  }
+  const ovis = labels["ovis"];
+  if (ovis && typeof ovis === "object" && !Array.isArray(ovis)) {
+    const ws = (ovis as Record<string, unknown>)["workspace"];
+    if (typeof ws === "string") {
+      const dir = dirNameFromPath(ws);
+      if (dir) return dir;
+    }
+  }
+  return null;
+}
+
+export function agentWorkspaceName(agent: Pick<HerdrAgent, "cwd" | "labels">): string | null {
+  return dirNameFromPath(agent.cwd) ?? extractOvisWorkspace(agent.labels);
+}
+
+export function agentLabel(
+  agent: Pick<HerdrAgent, "pane_id" | "agent" | "display_agent" | "cwd" | "labels">,
+): string {
+  const dir = agentWorkspaceName(agent);
+  const kind = formatAgentKind(agent.display_agent ?? agent.agent);
+  return dir ? `${dir} ${kind}` : `${kind} [${agent.pane_id.slice(0, 6)}]`;
 }
 
 /**
@@ -223,9 +392,29 @@ export class HerdrClient implements AgentRuntime {
   }
 
   async readAgent(target: string, lines = 160): Promise<string> {
-    const resolved = this.getAgent(target)?.pane_id ?? target;
+    const trimmed = target.trim();
+    const exactCached = trimmed ? this.agents.get(trimmed) : undefined;
+    let paneId: string;
+    if (exactCached && isAgentTerminal(exactCached)) {
+      paneId = exactCached.pane_id;
+    } else {
+      try {
+        await this.listAgents();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`failed to refresh agent list: ${msg}`);
+      }
+      const resolved = resolveAgentTarget(this.agents.values(), trimmed);
+      if (resolved.kind === "not_found") {
+        throw new AgentTargetError("not_found", trimmed);
+      }
+      if (resolved.kind === "ambiguous") {
+        throw new AgentTargetError("ambiguous", trimmed, resolved.candidates);
+      }
+      paneId = resolved.agent.pane_id;
+    }
     const res = await this.request<{ type: string; read?: { text?: string } }>("agent.read", {
-      target: resolved,
+      target: paneId,
       source: "recent_unwrapped",
       format: "text",
       strip_ansi: true,
@@ -235,16 +424,37 @@ export class HerdrClient implements AgentRuntime {
   }
 
   async promptAgent(target: string, text: string): Promise<HerdrAgent | null> {
-    const resolved = this.getAgent(target)?.pane_id ?? target;
+    const trimmed = target.trim();
+    const exactCached = trimmed ? this.agents.get(trimmed) : undefined;
+    let targetAgent: HerdrAgent;
+    if (exactCached && isAgentTerminal(exactCached)) {
+      targetAgent = exactCached;
+    } else {
+      try {
+        await this.listAgents();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`failed to refresh agent list: ${msg}`);
+      }
+      const resolved = resolveAgentTarget(this.agents.values(), trimmed);
+      if (resolved.kind === "not_found") {
+        throw new AgentTargetError("not_found", trimmed);
+      }
+      if (resolved.kind === "ambiguous") {
+        throw new AgentTargetError("ambiguous", trimmed, resolved.candidates);
+      }
+      targetAgent = resolved.agent;
+    }
+    const paneId = targetAgent.pane_id;
     const res = await this.request<{ type: string; agent?: HerdrAgent }>("agent.prompt", {
-      target: resolved,
+      target: paneId,
       text,
     });
     if (res.agent) {
       this.agents.set(res.agent.pane_id, res.agent);
       return res.agent;
     }
-    return this.agents.get(resolved) ?? null;
+    return this.agents.get(paneId) ?? targetAgent;
   }
 
   start(listeners: HerdrListeners): void {

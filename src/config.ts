@@ -17,11 +17,14 @@ export interface WhistleConfig {
   speechPace: SpeechPace;
   summaryModel: string;
   summaryThinking: ThinkingLevel;
+  ttsModel: string;
+  ttsVoice: string | null;
   language: string;
   runtime: RuntimeChoice;
   hcBin: string | null;
   hcPollMs: number;
   herdrSocket: string;
+  historyDir: string | null;
   host: string;
   port: number;
 }
@@ -63,6 +66,19 @@ export function parseSpeechPace(raw: string | undefined, fallback: SpeechPace = 
   return fallback;
 }
 
+export function parseHistoryDir(raw: string | undefined): string | null {
+  if (raw === undefined) {
+    return join(homedir(), ".local", "state", "whistle");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return join(homedir(), ".local", "state", "whistle");
+  const lower = trimmed.toLowerCase();
+  if (lower === "off" || lower === "none" || lower === "false") return null;
+  if (trimmed === "~") return homedir();
+  if (trimmed.startsWith("~/")) return join(homedir(), trimmed.slice(2));
+  return trimmed;
+}
+
 export function loadConfig(env: Record<string, string | undefined> = process.env): WhistleConfig {
   const defaultSocket = join(homedir(), ".config", "herdr", "herdr.sock");
   const port = Number(env["WHISTLE_PORT"] ?? 7327);
@@ -83,11 +99,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     speechPace: parseSpeechPace(env["WHISTLE_SPEECH_PACE"], "brisk"),
     summaryModel: text(env["WHISTLE_SUMMARY_MODEL"]) ?? "gemini-4-hydrogen",
     summaryThinking: parseThinking(env["WHISTLE_SUMMARY_THINKING"], ThinkingLevel.LOW),
+    ttsModel: text(env["WHISTLE_TTS_MODEL"]) ?? "gemini-3.8-flash-lite-tts",
+    ttsVoice: text(env["WHISTLE_TTS_VOICE"]) ?? text(env["WHISTLE_LIVE_VOICE"]),
     language: text(env["WHISTLE_LANGUAGE"]) ?? "zh-CN",
     runtime: parseRuntime(env["WHISTLE_RUNTIME"] ?? env["OVIS_RUNTIME"]),
     hcBin: text(env["WHISTLE_HC_BIN"]) ?? text(env["OVIS_HC_BIN"]),
     hcPollMs: parseIntClamped(env["WHISTLE_HC_POLL_MS"], 3000, 500, 60000),
     herdrSocket: text(env["HERDR_SOCKET"]) ?? defaultSocket,
+    historyDir: parseHistoryDir(env["WHISTLE_HISTORY_DIR"]),
     host: text(env["WHISTLE_HOST"]) ?? "127.0.0.1",
     port: Number.isFinite(port) && port > 0 ? port : 7327,
   };

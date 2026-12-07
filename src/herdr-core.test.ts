@@ -11,7 +11,7 @@ import {
   parseHcEventLine,
   type HcTerminalRow,
 } from "./herdr-core.ts";
-import { AgentStateTracker, matchAgent } from "./herdr.ts";
+import { AgentStateTracker, AgentTargetError, agentLabel, matchAgent } from "./herdr.ts";
 
 function loadFixture(name: string): HcTerminalRow {
   const path = join(import.meta.dir, "fixtures", name);
@@ -86,6 +86,34 @@ describe("herdr-core mapping", () => {
     expect(parsed.summary).not.toContain("secret-flag");
     expect(parsed.summary).not.toContain("secret-repo");
     expect(parsed.summary).not.toContain("Confidential");
+  });
+
+  test("maps hc ls terminal row with labels.ovis.workspace and detects label changes", () => {
+    const agent = mapHcTerminal({
+      address: "t9",
+      agent: "claude-code",
+      title: "128与AVP CSV任务分派",
+      cwd: null,
+      labels: { "ovis.workspace": "whistle" },
+      state: "live",
+      status: "idle",
+      turn: 4,
+    });
+    expect(agent.labels).toEqual({ "ovis.workspace": "whistle" });
+    expect(agentLabel(agent)).toBe("whistle Claude");
+
+    const prev = new Map([[agent.pane_id, agent]]);
+    const updated = mapHcTerminal({
+      address: "t9",
+      agent: "claude-code",
+      title: "128与AVP CSV任务分派",
+      cwd: null,
+      labels: { "ovis.workspace": "herdr" },
+      state: "live",
+      status: "idle",
+      turn: 4,
+    });
+    expect(haveAgentsChanged(prev, [updated])).toBe(true);
   });
 
   test("haveAgentsChanged detects pane removal, addition, rename, and status updates", () => {
@@ -323,5 +351,205 @@ describe("background-only turn completion detection (hc 0.1.23 + Claude Code)", 
     expect(agents.length).toBe(10);
     expect(maxInFlight).toBeLessThanOrEqual(3);
     expect(maxInFlight).toBe(3);
+  });
+
+  test("promptAgent rejects unknown target without invoking hc send and propagates hc send failure", async () => {
+    const calls: string[][] = [];
+    const client = new HerdrCoreClient("hc", {
+      runHc: async (args) => {
+        calls.push(args);
+        if (args[0] === "ls") {
+          return JSON.stringify({
+            terminals: [{ address: "t1", agent: "claude-code", cwd: "/tmp/whistle", state: "live", status: "idle", turn: 1 }],
+          });
+        }
+        if (args[0] === "send") {
+          throw new Error("hc send exited with code 1: pane not writable");
+        }
+        throw new Error(`unexpected args: ${args.join(" ")}`);
+      },
+    });
+
+    await expect(client.promptAgent("nonexistent", "hello")).rejects.toThrow("target not found: nonexistent");
+    expect(calls.some((c) => c[0] === "send")).toBe(false);
+
+    await expect(client.promptAgent("t1", "run test")).rejects.toThrow("hc send exited with code 1: pane not writable");
+    expect(calls.some((c) => c[0] === "send" && c[1] === "t1")).toBe(true);
+  });
+
+  test("promptAgent with real hc-ls.json rejects ambiguous same-dir agents and zsh shells without calling hc send", async () => {
+    const hcLsRaw = readFileSync(join(import.meta.dir, "fixtures", "hc-ls.json"), "utf8");
+    const sendCalls: string[][] = [];
+    const client = new HerdrCoreClient("hc", {
+      runHc: async (args) => {
+        if (args[0] === "ls") return hcLsRaw;
+        if (args[0] === "get") {
+          return JSON.stringify({
+            address: args[1],
+            state: "live",
+            turn: 822,
+            status: { app: "claude-code", state: "working", msg: "Running task" },
+            records: {},
+          });
+        }
+        if (args[0] === "send") {
+          sendCalls.push(args);
+          return "";
+        }
+        throw new Error(`unexpected args: ${args.join(" ")}`);
+      },
+    });
+
+    // Two daily-work claude-code panes -> ambiguous, never calls hc send
+    let ambErr: unknown;
+    try {
+      await client.promptAgent("daily-work Claude", "check logs");
+    } catch (e) {
+      ambErr = e;
+    }
+    expect(ambErr).toBeInstanceOf(AgentTargetError);
+    expect((ambErr as AgentTargetError).reason).toBe("ambiguous");
+    expect((ambErr as AgentTargetError).candidates.map((c) => c.pane_id)).toEqual(["t4n", "t4w"]);
+    expect(sendCalls.length).toBe(0);
+
+    // Plain zsh terminal by cwd or pane_id -> not_found, never calls hc send
+    let shellErr: unknown;
+    try {
+      await client.promptAgent("kasumi", "ls");
+    } catch (e) {
+      shellErr = e;
+    }
+    expect(shellErr).toBeInstanceOf(AgentTargetError);
+    expect((shellErr as AgentTargetError).reason).toBe("not_found");
+    expect(sendCalls.length).toBe(0);
+
+    // Unique agent by directory or exact pane_id -> sends to resolved pane_id
+    const sentUnique = await client.promptAgent("personal-context-server", "run tests");
+    expect(sentUnique?.pane_id).toBe("t4v");
+    const sentExact = await client.promptAgent("t4w", "status?");
+    expect(sentExact?.pane_id).toBe("t4w");
+    expect(sendCalls).toEqual([
+      ["send", "t4v", "run tests"],
+      ["send", "t4w", "status?"],
+    ]);
+  });
+
+  test("H1: promptAgent refreshes roster before resolving by name, fails without using stale cache on refresh error, and sends directly for exact pane_id", async () => {
+    let lsCalls = 0;
+    let shouldFailLs = false;
+    let terminals: HcTerminalRow[] = [
+      { address: "t4n", agent: "claude-code", cwd: "/Users/yu/bravestudio/daily-work", state: "live", status: "done", turn: 1 },
+    ];
+    const sendCalls: string[][] = [];
+
+    const client = new HerdrCoreClient("hc", {
+      runHc: async (args) => {
+        if (args[0] === "ls") {
+          lsCalls += 1;
+          if (shouldFailLs) throw new Error("hc ls exited with code 1: daemon busy");
+          return JSON.stringify({ terminals });
+        }
+        if (args[0] === "send") {
+          sendCalls.push(args);
+          return "";
+        }
+        throw new Error(`unexpected args: ${args.join(" ")}`);
+      },
+    });
+
+    // Seed cache with only one daily-work Claude (t4n).
+    await client.listAgents();
+    expect(lsCalls).toBe(1);
+
+    // 1. Exact pane_id ("t4n") sends directly without refreshing first.
+    const directRes = await client.promptAgent("t4n", "ping");
+    expect(directRes?.pane_id).toBe("t4n");
+    expect(sendCalls).toEqual([["send", "t4n", "ping"]]);
+    // Only the post-send refresh ran (lsCalls incremented by 1, not 2).
+    expect(lsCalls).toBe(2);
+
+    // 2. A second daily-work Claude (t4w) appears in herdr; sending by name MUST refresh first and detect ambiguity.
+    terminals = [
+      ...terminals,
+      { address: "t4w", agent: "claude-code", cwd: "/Users/yu/bravestudio/daily-work", state: "live", status: "done", turn: 2 },
+    ];
+    let ambErr: unknown;
+    try {
+      await client.promptAgent("daily-work Claude", "run build");
+    } catch (e) {
+      ambErr = e;
+    }
+    expect(ambErr).toBeInstanceOf(AgentTargetError);
+    expect((ambErr as AgentTargetError).reason).toBe("ambiguous");
+    expect((ambErr as AgentTargetError).candidates.map((c) => c.pane_id)).toEqual(["t4n", "t4w"]);
+    expect(sendCalls.length).toBe(1);
+
+    // 3. If refresh fails when sending by name, MUST fail with refresh error and NOT fall back to stale cache.
+    terminals = [
+      { address: "t4v", agent: "claude-code", cwd: "/Users/yu/dev/personal-context-server", state: "live", status: "done", turn: 1 },
+    ];
+    await client.listAgents();
+    shouldFailLs = true;
+    await expect(client.promptAgent("personal-context-server Claude", "hi")).rejects.toThrow(
+      "daemon busy",
+    );
+    expect(sendCalls.length).toBe(1);
+  });
+
+  test("M2 (review2): readAgent refreshes roster before resolving by name, fails on refresh error without stale fallback, and reads directly for exact pane_id", async () => {
+    let lsCalls = 0;
+    let shouldFailLs = false;
+    let terminals: HcTerminalRow[] = [
+      { address: "t4n", agent: "claude-code", cwd: "/Users/yu/bravestudio/daily-work", state: "live", status: "done", turn: 1 },
+    ];
+    const readCalls: string[][] = [];
+
+    const client = new HerdrCoreClient("hc", {
+      runHc: async (args) => {
+        if (args[0] === "ls") {
+          lsCalls += 1;
+          if (shouldFailLs) throw new Error("hc ls exited with code 1: daemon busy");
+          return JSON.stringify({ terminals });
+        }
+        if (args[0] === "read") {
+          readCalls.push(args);
+          return `log from ${args[1]}`;
+        }
+        throw new Error(`unexpected args: ${args.join(" ")}`);
+      },
+    });
+
+    await client.listAgents();
+    expect(lsCalls).toBe(1);
+
+    // 1. Exact cached pane_id reads directly without refreshing.
+    expect(await client.readAgent("t4n", 60)).toBe("log from t4n");
+    expect(lsCalls).toBe(1);
+    expect(readCalls).toEqual([["read", "t4n", "--lines", "60"]]);
+
+    // 2. Second same-dir agent appears; name-based read MUST refresh and return ambiguous without calling hc read.
+    terminals = [
+      ...terminals,
+      { address: "t4w", agent: "claude-code", cwd: "/Users/yu/bravestudio/daily-work", state: "live", status: "done", turn: 2 },
+    ];
+    let ambErr: unknown;
+    try {
+      await client.readAgent("daily-work Claude", 60);
+    } catch (e) {
+      ambErr = e;
+    }
+    expect(ambErr).toBeInstanceOf(AgentTargetError);
+    expect((ambErr as AgentTargetError).reason).toBe("ambiguous");
+    expect((ambErr as AgentTargetError).candidates.map((c) => c.pane_id)).toEqual(["t4n", "t4w"]);
+    expect(readCalls.length).toBe(1);
+
+    // 3. Refresh failure on name-based read MUST fail without using stale cache.
+    terminals = [
+      { address: "t4v", agent: "claude-code", cwd: "/Users/yu/dev/personal-context-server", state: "live", status: "done", turn: 1 },
+    ];
+    await client.listAgents();
+    shouldFailLs = true;
+    await expect(client.readAgent("personal-context-server Claude", 60)).rejects.toThrow("daemon busy");
+    expect(readCalls.length).toBe(1);
   });
 });

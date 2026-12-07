@@ -1,5 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { AgentStateTracker, type HerdrAgent } from "./herdr.ts";
+import {
+  AgentStateTracker,
+  agentLabel,
+  extractOvisWorkspace,
+  filterAgentTerminals,
+  formatAgentKind,
+  isAgentTerminal,
+  matchAgent,
+  resolveAgentTarget,
+  type HerdrAgent,
+} from "./herdr.ts";
 
 function makeAgent(overrides: Partial<HerdrAgent> = {}): HerdrAgent {
   return {
@@ -66,5 +76,147 @@ describe("AgentStateTracker", () => {
     tracker.prune(["p1"]);
     expect(tracker.getTracked("p1")).toBeDefined();
     expect(tracker.getTracked("p2")).toBeUndefined();
+  });
+});
+
+describe("agentLabel and naming without terminal title", () => {
+  test("formats label from cwd basename + normalized agent kind, ignoring stale title", () => {
+    const agent = makeAgent({
+      pane_id: "t4n",
+      agent: "claude-code",
+      display_agent: "claude-code",
+      name: "old-name",
+      title: "128与AVP CSV任务分派",
+      cwd: "/Users/yu/dev/whistle/",
+    });
+    expect(agentLabel(agent)).toBe("whistle Claude");
+  });
+
+  test("falls back to labels.ovis.workspace (flat or nested) when cwd is missing", () => {
+    const flat = makeAgent({
+      pane_id: "t1",
+      agent: "codex",
+      display_agent: "codex",
+      title: "stale title",
+      cwd: null,
+      labels: { "ovis.workspace": "payments-api" },
+    });
+    expect(agentLabel(flat)).toBe("payments-api Codex");
+
+    const nested = makeAgent({
+      pane_id: "t2",
+      agent: "gemini-cli",
+      display_agent: null,
+      title: "stale title",
+      cwd: null,
+      labels: { ovis: { workspace: "/Users/yu/dev/billing/" } },
+    });
+    expect(agentLabel(nested)).toBe("billing Gemini");
+    expect(extractOvisWorkspace(nested.labels)).toBe("billing");
+  });
+
+  test("falls back to kind + pane_id without leaking terminal title when cwd and workspace are absent", () => {
+    const agent = makeAgent({
+      pane_id: "t4x",
+      agent: "claude-code",
+      display_agent: "claude-code",
+      title: "项目Token用量统计",
+      cwd: null,
+      labels: null,
+    });
+    expect(agentLabel(agent)).toBe("Claude [t4x]");
+    expect(agentLabel(agent)).not.toContain("项目Token用量统计");
+  });
+
+  test("normalizes common agent kinds and preserves unknown kinds", () => {
+    expect(formatAgentKind("claude-code")).toBe("Claude");
+    expect(formatAgentKind("Claude Code")).toBe("Claude");
+    expect(formatAgentKind("codex-cli")).toBe("Codex");
+    expect(formatAgentKind("opencode")).toBe("OpenCode");
+    expect(formatAgentKind("custom-bot")).toBe("custom-bot");
+    expect(formatAgentKind(null)).toBe("agent");
+  });
+
+  test("matchAgent matches cwd/workspace label and kind, but does not match stale terminal title", () => {
+    const agent = makeAgent({
+      pane_id: "t4n",
+      terminal_id: "t4n",
+      agent: "claude-code",
+      display_agent: "claude-code",
+      title: "128与AVP CSV任务分派",
+      cwd: "/Users/yu/dev/whistle",
+    });
+    const map = new Map([[agent.pane_id, agent]]);
+    expect(matchAgent(map, "whistle Claude")?.pane_id).toBe("t4n");
+    expect(matchAgent(map, "whistle")?.pane_id).toBe("t4n");
+    expect(matchAgent(map, "claude")?.pane_id).toBe("t4n");
+    expect(matchAgent(map, "128与AVP")).toBeUndefined();
+  });
+
+  test("isAgentTerminal and filterAgentTerminals exclude plain shells and empty agents", () => {
+    const cases: Array<[string | null, boolean]> = [
+      ["claude-code", true],
+      ["codex", true],
+      ["gemini-cli", true],
+      ["opencode", true],
+      ["zsh", false],
+      ["bash", false],
+      ["/bin/zsh", false],
+      ["-bash", false],
+      ["fish", false],
+      ["pwsh.exe", false],
+      ["sh", false],
+      [null, false],
+      ["", false],
+    ];
+    for (const [kind, expected] of cases) {
+      expect(isAgentTerminal({ agent: kind, display_agent: kind })).toBe(expected);
+    }
+    const mixed = [
+      makeAgent({ pane_id: "s1", agent: "zsh", display_agent: "zsh" }),
+      makeAgent({ pane_id: "a1", agent: "claude-code", display_agent: "claude-code" }),
+      makeAgent({ pane_id: "s2", agent: "bash", display_agent: "bash" }),
+      makeAgent({ pane_id: "a2", agent: "codex", display_agent: "codex" }),
+    ];
+    expect(filterAgentTerminals(mixed).map((a) => a.pane_id)).toEqual(["a1", "a2"]);
+  });
+
+  test("resolveAgentTarget requires unique AI agent match and ignores plain shells", () => {
+    const agents = [
+      makeAgent({ pane_id: "t2q", terminal_id: "t2q", agent: "zsh", display_agent: "zsh", cwd: "/Users/yu/dev/kasumi" }),
+      makeAgent({ pane_id: "t4n", terminal_id: "t4n", agent: "claude-code", display_agent: "claude-code", cwd: "/Users/yu/bravestudio/daily-work", agent_status: "working" }),
+      makeAgent({ pane_id: "t4v", terminal_id: "t4v", agent: "claude-code", display_agent: "claude-code", cwd: "/Users/yu/dev/personal-context-server", agent_status: "done" }),
+      makeAgent({ pane_id: "t4w", terminal_id: "t4w", agent: "claude-code", display_agent: "claude-code", cwd: "/Users/yu/bravestudio/daily-work", agent_status: "done" }),
+    ];
+
+    // Unique pane_id or unique label matches cleanly
+    expect(resolveAgentTarget(agents, "t4n")).toMatchObject({ kind: "match", agent: { pane_id: "t4n" } });
+    expect(resolveAgentTarget(agents, "personal-context-server Claude")).toMatchObject({
+      kind: "match",
+      agent: { pane_id: "t4v" },
+    });
+    expect(resolveAgentTarget(agents, "personal-context-server")).toMatchObject({
+      kind: "match",
+      agent: { pane_id: "t4v" },
+    });
+
+    // Ambiguous same-dir agents or shared kind return ambiguous with candidates
+    const ambDir = resolveAgentTarget(agents, "daily-work Claude");
+    expect(ambDir).toEqual({
+      kind: "ambiguous",
+      candidates: [
+        { pane_id: "t4n", label: "daily-work Claude", status: "working", cwd: "/Users/yu/bravestudio/daily-work" },
+        { pane_id: "t4w", label: "daily-work Claude", status: "done", cwd: "/Users/yu/bravestudio/daily-work" },
+      ],
+    });
+    expect(resolveAgentTarget(agents, "daily-work").kind).toBe("ambiguous");
+    expect(resolveAgentTarget(agents, "Claude").kind).toBe("ambiguous");
+    expect(resolveAgentTarget(agents, "t4").kind).toBe("ambiguous");
+
+    // Plain shell terminals and unknown targets return not_found
+    expect(resolveAgentTarget(agents, "kasumi")).toEqual({ kind: "not_found" });
+    expect(resolveAgentTarget(agents, "t2q")).toEqual({ kind: "not_found" });
+    expect(resolveAgentTarget(agents, "unknown")).toEqual({ kind: "not_found" });
+    expect(resolveAgentTarget(agents, "   ")).toEqual({ kind: "not_found" });
   });
 });

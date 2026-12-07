@@ -3,9 +3,12 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import {
   AgentStateTracker,
+  AgentTargetError,
   HerdrClient,
   agentLabel,
+  isAgentTerminal,
   matchAgent,
+  resolveAgentTarget,
   type AgentRuntime,
   type AgentStatus,
   type BackgroundPendingInfo,
@@ -28,6 +31,7 @@ export interface HcTerminalRow {
   name?: string | null;
   title?: string | null;
   cwd?: string | null;
+  labels?: Record<string, unknown> | null;
   state?: string;
   status?: string | { app?: string; state?: string; status?: string; msg?: string; kind?: string } | null;
   status_ms?: number | null;
@@ -132,6 +136,9 @@ export function mapHcTerminal(row: HcTerminalRow): HerdrAgent {
     completion_seq: typeof row.turn === "number" ? row.turn : null,
     focused: false,
   };
+  if (row.labels && typeof row.labels === "object" && !Array.isArray(row.labels)) {
+    mapped.labels = row.labels;
+  }
   if (backgroundPending) {
     mapped.background_pending = backgroundPending;
   }
@@ -257,6 +264,7 @@ export function haveAgentsChanged(prev: ReadonlyMap<string, HerdrAgent>, next: H
       p.cwd !== a.cwd ||
       p.agent !== a.agent ||
       p.display_agent !== a.display_agent ||
+      agentLabel(p) !== agentLabel(a) ||
       !sameBackgroundPending(p.background_pending, a.background_pending)
     ) {
       return true;
@@ -306,6 +314,10 @@ function hasInlineDetail(row: HcTerminalRow): boolean {
 
 function mergeHcRowWithDetail(lsRow: HcTerminalRow, detail: HcTerminalRow): HcTerminalRow {
   const statusApp = typeof detail.status === "object" && detail.status !== null ? (detail.status.app ?? null) : null;
+  const labels =
+    lsRow.labels || detail.labels
+      ? { ...(lsRow.labels ?? {}), ...(detail.labels ?? {}) }
+      : null;
   return {
     ...lsRow,
     ...detail,
@@ -314,6 +326,7 @@ function mergeHcRowWithDetail(lsRow: HcTerminalRow, detail: HcTerminalRow): HcTe
     cwd: detail.cwd ?? lsRow.cwd ?? null,
     title: detail.title ?? lsRow.title ?? null,
     name: detail.name ?? lsRow.name ?? null,
+    labels,
     turn: detail.turn ?? lsRow.turn ?? null,
   };
 }
@@ -385,7 +398,8 @@ export class HerdrCoreClient implements AgentRuntime {
       new Response(proc.stderr).text(),
     ]);
     if (code !== 0) {
-      throw new Error(stderr.trim() || stdout.trim() || `hc ${args[0]} exited with code ${code}`);
+      const detail = stderr.trim() || stdout.trim();
+      throw new Error(`hc ${args[0]} exited with code ${code}${detail ? `: ${detail}` : ""}`);
     }
     return stdout;
   }
@@ -469,19 +483,60 @@ export class HerdrCoreClient implements AgentRuntime {
   }
 
   async readAgent(target: string, lines = 160): Promise<string> {
-    const resolved = this.getAgent(target)?.pane_id ?? target;
-    return this.runHc(["read", resolved, "--lines", String(Math.max(0, Math.floor(lines)))]);
+    const trimmed = target.trim();
+    const exactCached = trimmed ? this.agents.get(trimmed) : undefined;
+    let paneId: string;
+    if (exactCached && isAgentTerminal(exactCached)) {
+      paneId = exactCached.pane_id;
+    } else {
+      try {
+        await this.listAgents();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`failed to refresh agent list: ${msg}`);
+      }
+      const resolved = resolveAgentTarget(this.agents.values(), trimmed);
+      if (resolved.kind === "not_found") {
+        throw new AgentTargetError("not_found", trimmed);
+      }
+      if (resolved.kind === "ambiguous") {
+        throw new AgentTargetError("ambiguous", trimmed, resolved.candidates);
+      }
+      paneId = resolved.agent.pane_id;
+    }
+    return this.runHc(["read", paneId, "--lines", String(Math.max(0, Math.floor(lines)))]);
   }
 
   async promptAgent(target: string, text: string): Promise<HerdrAgent | null> {
-    const resolved = this.getAgent(target)?.pane_id ?? target;
-    await this.runHc(["send", resolved, text]);
+    const trimmed = target.trim();
+    const exactCached = trimmed ? this.agents.get(trimmed) : undefined;
+    let targetAgent: HerdrAgent;
+    if (exactCached && isAgentTerminal(exactCached)) {
+      targetAgent = exactCached;
+    } else {
+      try {
+        await this.listAgents();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`failed to refresh agent list: ${msg}`);
+      }
+      const resolved = resolveAgentTarget(this.agents.values(), trimmed);
+      if (resolved.kind === "not_found") {
+        throw new AgentTargetError("not_found", trimmed);
+      }
+      if (resolved.kind === "ambiguous") {
+        throw new AgentTargetError("ambiguous", trimmed, resolved.candidates);
+      }
+      targetAgent = resolved.agent;
+    }
+    const paneId = targetAgent.pane_id;
+    await this.runHc(["send", paneId, text]);
     try {
       await this.listAgents();
     } catch {
       // return cached snapshot if immediate refresh fails
     }
-    return this.agents.get(resolved) ?? null;
+    return this.agents.get(paneId) ?? targetAgent;
   }
 
   start(listeners: HerdrListeners): void {

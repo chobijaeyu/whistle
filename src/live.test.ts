@@ -1,11 +1,15 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { MediaModality, type GoogleGenAI, type LiveServerMessage, type Session } from "@google/genai";
 import { loadConfig } from "./config.ts";
-import type { AgentRuntime } from "./herdr.ts";
+import { HerdrCoreClient, mapHcTerminal, type HcTerminalRow } from "./herdr-core.ts";
+import type { AgentRuntime, HerdrAgent } from "./herdr.ts";
 import {
   LIVE_RATES_PER_M,
   LiveBridge,
   UsageTracker,
+  buildSystemInstruction,
   type LiveOutboundEvent,
   type ResumptionState,
 } from "./live.ts";
@@ -297,6 +301,355 @@ describe("LiveBridge session ownership and lifecycle", () => {
 
     const payload = JSON.stringify(handles[0]!.sentClientContent[0]);
     expect(payload).toContain("Background still running: /tmp/x.log 新增行");
+    bridge.close();
+  });
+
+  test("seedBriefContext sends recently spoken briefs with turnComplete=false as silent context", async () => {
+    const { ai, handles } = createMockGenAI();
+    const bridge = new LiveBridge(ai, makeTestConfig(), makeStubRuntime(), () => {});
+
+    await bridge.connect();
+    const brief = {
+      ...makeBrief("t4n", "whistle Claude 测试已通过"),
+      status: "blocked" as const,
+      decision: "是否合并 PR？",
+      backgroundTasks: ["monitor A"],
+    };
+    expect(bridge.seedBriefContext([brief])).toBe(true);
+    expect(handles[0]!.sentClientContent.length).toBe(1);
+
+    const sent = handles[0]!.sentClientContent[0] as { turnComplete?: boolean; turns?: unknown };
+    expect(sent.turnComplete).toBe(false);
+    const payload = JSON.stringify(sent);
+    expect(payload).toContain("RECENTLY SPOKEN BRIEF CONTEXT");
+    expect(payload).toContain("t4n");
+    expect(payload).toContain("是否合并 PR？");
+    expect(payload).toContain("monitor A");
+    bridge.close();
+  });
+
+  test("emits tool_call events with result payloads on both success and error", async () => {
+    const { ai, handles } = createMockGenAI();
+    const events: LiveOutboundEvent[] = [];
+    const runtime: AgentRuntime = {
+      ...makeStubRuntime(),
+      promptAgent: async (target, text) => ({
+        pane_id: target,
+        terminal_id: target,
+        workspace_id: "default",
+        tab_id: "default",
+        agent: "claude-code",
+        display_agent: "claude-code",
+        name: null,
+        title: null,
+        cwd: "/Users/yu/dev/whistle",
+        agent_status: "working",
+        completion_seq: 2,
+        focused: false,
+      }),
+    };
+
+    const bridge = new LiveBridge(ai, makeTestConfig(), runtime, (e) => events.push(e));
+    await bridge.connect();
+
+    handles[0]!.callbacks.onmessage?.({
+      toolCall: {
+        functionCalls: [
+          { id: "call-1", name: "send_to_agent", args: { target: "t1", message: "run bun test" } },
+          { id: "call-2", name: "send_to_agent", args: { target: "t1", message: "" } },
+        ],
+      },
+    } as unknown as LiveServerMessage);
+    await Bun.sleep(10);
+
+    const doneEvent = events.find((e) => e.type === "tool_call" && e.status === "done");
+    expect(doneEvent).toEqual({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t1", message: "run bun test" },
+      status: "done",
+      summary: "sent to whistle Claude",
+      result: {
+        ok: true,
+        pane_id: "t1",
+        label: "whistle Claude",
+        sent: "run bun test",
+      },
+    });
+
+    const errEvent = events.find((e) => e.type === "tool_call" && e.status === "error");
+    expect(errEvent).toEqual({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t1", message: "" },
+      status: "error",
+      summary: "target and message are required",
+      result: {
+        ok: false,
+        target: "t1",
+        reason: "target and message are required",
+        error: "target and message are required",
+      },
+    });
+    bridge.close();
+  });
+
+  test("send_to_agent returns explicit ok:false and reason when runtime rejects target or hc send fails", async () => {
+    const { ai, handles } = createMockGenAI();
+    const events: LiveOutboundEvent[] = [];
+    const runtime: AgentRuntime = {
+      ...makeStubRuntime(),
+      promptAgent: async (target) => {
+        if (target === "missing-pane") {
+          throw new Error("target not found: missing-pane");
+        }
+        throw new Error("hc send exited with code 1: terminal closed");
+      },
+    };
+
+    const bridge = new LiveBridge(ai, makeTestConfig(), runtime, (e) => events.push(e));
+    await bridge.connect();
+
+    handles[0]!.callbacks.onmessage?.({
+      toolCall: {
+        functionCalls: [
+          { id: "c-miss", name: "send_to_agent", args: { target: "missing-pane", message: "hello" } },
+          { id: "c-exit", name: "send_to_agent", args: { target: "t1", message: "run test" } },
+        ],
+      },
+    } as unknown as LiveServerMessage);
+    await Bun.sleep(10);
+
+    const responses = handles[0]!.sentToolResponses.flatMap(
+      (r) => (r as { functionResponses: Array<{ id: string; response: Record<string, unknown> }> }).functionResponses,
+    );
+    expect(responses.find((r) => r.id === "c-miss")?.response).toEqual({
+      ok: false,
+      target: "missing-pane",
+      reason: "target not found: missing-pane",
+      error: "target not found: missing-pane",
+    });
+    expect(responses.find((r) => r.id === "c-exit")?.response).toEqual({
+      ok: false,
+      target: "t1",
+      reason: "hc send exited with code 1: terminal closed",
+      error: "hc send exited with code 1: terminal closed",
+    });
+    bridge.close();
+  });
+
+  test("systemInstruction requires calling send_to_agent, forbids claiming sent before ok:true, and requires honest failure reporting", async () => {
+    const config = makeTestConfig();
+    const prompt = buildSystemInstruction(config, [], "brisk");
+    expect(prompt).toContain("MUST actually call send_to_agent");
+    expect(prompt).toContain("ok: true");
+    expect(prompt).toContain("ok: false");
+    expect(prompt).toContain("exact failure reason");
+    expect(prompt).toContain('reason: "ambiguous"');
+    expect(prompt).toContain("NEVER pick one yourself");
+    expect(prompt).toContain("by their labels");
+    expect(prompt).toContain("after the user answers");
+    expect(prompt).toContain("agrees with or replies to an agent's proposal");
+    expect(prompt).toContain("NEVER substitute promise phrases");
+    expect(prompt).toContain("NEVER push the action back to the user");
+
+    const { ai, connectCalls } = createMockGenAI();
+    const bridge = new LiveBridge(ai, config, makeStubRuntime(), () => {});
+    await bridge.connect();
+    expect(connectCalls[0]?.config?.systemInstruction).toBe(prompt);
+    bridge.close();
+  });
+
+  test("roster in systemInstruction and list_agents excludes plain shells using real hc-ls.json fixture", async () => {
+    const raw = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "hc-ls.json"), "utf8")) as {
+      terminals: HcTerminalRow[];
+    };
+    const allAgents: HerdrAgent[] = raw.terminals.map(mapHcTerminal);
+    expect(allAgents.length).toBe(55);
+
+    const config = makeTestConfig();
+    const prompt = buildSystemInstruction(config, allAgents, "brisk");
+    expect(prompt).toContain("- daily-work Claude | pane_id=t4n | status=working");
+    expect(prompt).toContain("- personal-context-server Claude | pane_id=t4v | status=done");
+    expect(prompt).toContain("- daily-work Claude | pane_id=t4w | status=done");
+    expect(prompt).not.toContain("zsh");
+    expect(prompt).not.toContain("pane_id=t2q");
+    expect(prompt).not.toContain("kasumi");
+
+    const shellOnlyPrompt = buildSystemInstruction(
+      config,
+      allAgents.filter((a) => a.agent === "zsh"),
+      "brisk",
+    );
+    expect(shellOnlyPrompt).toContain("None currently detected.");
+
+    const { ai, handles } = createMockGenAI();
+    const events: LiveOutboundEvent[] = [];
+    const runtime: AgentRuntime = {
+      ...makeStubRuntime(),
+      getCachedAgents: () => allAgents,
+      listAgents: async () => allAgents,
+    };
+    const bridge = new LiveBridge(ai, config, runtime, (e) => events.push(e));
+    await bridge.connect();
+
+    handles[0]!.callbacks.onmessage?.({
+      toolCall: {
+        functionCalls: [{ id: "call-ls", name: "list_agents", args: {} }],
+      },
+    } as unknown as LiveServerMessage);
+    await Bun.sleep(10);
+
+    const responses = handles[0]!.sentToolResponses.flatMap(
+      (r) => (r as { functionResponses: Array<{ id: string; response: Record<string, unknown> }> }).functionResponses,
+    );
+    const listRes = responses.find((r) => r.id === "call-ls")?.response as {
+      agents: Array<{ pane_id: string; label: string; status: string; cwd: string | null }>;
+    };
+    expect(listRes.agents).toEqual([
+      { pane_id: "t4n", label: "daily-work Claude", status: "working", cwd: "/Users/yu/bravestudio/daily-work" },
+      {
+        pane_id: "t4v",
+        label: "personal-context-server Claude",
+        status: "done",
+        cwd: "/Users/yu/dev/personal-context-server",
+      },
+      { pane_id: "t4w", label: "daily-work Claude", status: "done", cwd: "/Users/yu/bravestudio/daily-work" },
+    ]);
+    const doneEvent = events.find((e) => e.type === "tool_call" && e.name === "list_agents" && e.status === "done");
+    expect(doneEvent && doneEvent.type === "tool_call" ? doneEvent.summary : null).toBe("3 agent(s)");
+    bridge.close();
+  });
+
+  test("send_to_agent returns ambiguous with candidates or not_found without sending, and sends only on unique match", async () => {
+    const hcLsRaw = readFileSync(join(import.meta.dir, "fixtures", "hc-ls.json"), "utf8");
+    const sendCalls: string[][] = [];
+    const client = new HerdrCoreClient("hc", {
+      runHc: async (args) => {
+        if (args[0] === "ls") return hcLsRaw;
+        if (args[0] === "get") {
+          return JSON.stringify({
+            address: args[1],
+            state: "live",
+            turn: 822,
+            status: { app: "claude-code", state: "working", msg: "Running task" },
+            records: {},
+          });
+        }
+        if (args[0] === "send") {
+          sendCalls.push(args);
+          return "";
+        }
+        throw new Error(`unexpected args: ${args.join(" ")}`);
+      },
+    });
+    await client.listAgents();
+
+    const { ai, handles } = createMockGenAI();
+    const events: LiveOutboundEvent[] = [];
+    const bridge = new LiveBridge(ai, makeTestConfig(), client, (e) => events.push(e));
+    await bridge.connect();
+
+    handles[0]!.callbacks.onmessage?.({
+      toolCall: {
+        functionCalls: [
+          { id: "c-amb", name: "send_to_agent", args: { target: "daily-work Claude", message: "run test" } },
+          { id: "c-shell", name: "send_to_agent", args: { target: "kasumi", message: "ls" } },
+          { id: "c-none", name: "send_to_agent", args: { target: "no-such-agent", message: "hi" } },
+          { id: "c-ok", name: "send_to_agent", args: { target: "personal-context-server", message: "check status" } },
+        ],
+      },
+    } as unknown as LiveServerMessage);
+    await Bun.sleep(20);
+
+    const responses = handles[0]!.sentToolResponses.flatMap(
+      (r) => (r as { functionResponses: Array<{ id: string; response: Record<string, unknown> }> }).functionResponses,
+    );
+    expect(responses.find((r) => r.id === "c-amb")?.response).toEqual({
+      ok: false,
+      reason: "ambiguous",
+      candidates: [
+        { pane_id: "t4n", label: "daily-work Claude", status: "working", cwd: "/Users/yu/bravestudio/daily-work" },
+        { pane_id: "t4w", label: "daily-work Claude", status: "done", cwd: "/Users/yu/bravestudio/daily-work" },
+      ],
+    });
+    expect(responses.find((r) => r.id === "c-shell")?.response).toEqual({
+      ok: false,
+      reason: "not_found",
+    });
+    expect(responses.find((r) => r.id === "c-none")?.response).toEqual({
+      ok: false,
+      reason: "not_found",
+    });
+    expect(responses.find((r) => r.id === "c-ok")?.response).toEqual({
+      ok: true,
+      pane_id: "t4v",
+      label: "personal-context-server Claude",
+      sent: "check status",
+    });
+    expect(sendCalls).toEqual([["send", "t4v", "check status"]]);
+    bridge.close();
+  });
+
+  test("M2: read_agent_detail returns ambiguous with candidates or not_found without reading, and reads only on unique match", async () => {
+    const hcLsRaw = readFileSync(join(import.meta.dir, "fixtures", "hc-ls.json"), "utf8");
+    const readCalls: string[][] = [];
+    const client = new HerdrCoreClient("hc", {
+      runHc: async (args) => {
+        if (args[0] === "ls") return hcLsRaw;
+        if (args[0] === "get") {
+          return JSON.stringify({
+            address: args[1],
+            state: "live",
+            turn: 822,
+            status: { app: "claude-code", state: "working", msg: "Running task" },
+            records: {},
+          });
+        }
+        if (args[0] === "read") {
+          readCalls.push(args);
+          return `output from ${args[1]}`;
+        }
+        throw new Error(`unexpected args: ${args.join(" ")}`);
+      },
+    });
+    await client.listAgents();
+
+    const { ai, handles } = createMockGenAI();
+    const bridge = new LiveBridge(ai, makeTestConfig(), client, () => {});
+    await bridge.connect();
+
+    handles[0]!.callbacks.onmessage?.({
+      toolCall: {
+        functionCalls: [
+          { id: "r-amb", name: "read_agent_detail", args: { target: "daily-work Claude", lines: 80 } },
+          { id: "r-shell", name: "read_agent_detail", args: { target: "kasumi", lines: 80 } },
+          { id: "r-ok", name: "read_agent_detail", args: { target: "personal-context-server", lines: 80 } },
+        ],
+      },
+    } as unknown as LiveServerMessage);
+    await Bun.sleep(20);
+
+    const responses = handles[0]!.sentToolResponses.flatMap(
+      (r) => (r as { functionResponses: Array<{ id: string; response: Record<string, unknown> }> }).functionResponses,
+    );
+    expect(responses.find((r) => r.id === "r-amb")?.response).toEqual({
+      ok: false,
+      reason: "ambiguous",
+      candidates: [
+        { pane_id: "t4n", label: "daily-work Claude", status: "working", cwd: "/Users/yu/bravestudio/daily-work" },
+        { pane_id: "t4w", label: "daily-work Claude", status: "done", cwd: "/Users/yu/bravestudio/daily-work" },
+      ],
+    });
+    expect(responses.find((r) => r.id === "r-shell")?.response).toEqual({
+      ok: false,
+      reason: "not_found",
+    });
+    expect(responses.find((r) => r.id === "r-ok")?.response).toEqual({
+      target: "personal-context-server",
+      excerpt: "output from t4v",
+    });
+    expect(readCalls).toEqual([["read", "t4v", "--lines", "80"]]);
     bridge.close();
   });
 });

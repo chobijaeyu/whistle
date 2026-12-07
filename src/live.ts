@@ -10,7 +10,13 @@ import {
   type UsageMetadata,
 } from "@google/genai";
 import type { SpeechPace, WhistleConfig } from "./config.ts";
-import { agentLabel, type AgentRuntime, type HerdrAgent } from "./herdr.ts";
+import {
+  AgentTargetError,
+  agentLabel,
+  filterAgentTerminals,
+  type AgentRuntime,
+  type HerdrAgent,
+} from "./herdr.ts";
 import { cleanTranscript, type AgentBrief } from "./summarizer.ts";
 
 /** Official Gemini Live API session resumption handle lifetime (2 hours). */
@@ -141,7 +147,14 @@ export type LiveOutboundEvent =
   | { type: "interrupted" }
   | { type: "turn_complete"; interactionStatus?: string }
   | { type: "transcript"; role: "user" | "assistant"; text: string }
-  | { type: "tool_call"; name: string; args: Record<string, unknown>; status: "running" | "done" | "error"; summary?: string }
+  | {
+      type: "tool_call";
+      name: string;
+      args: Record<string, unknown>;
+      status: "running" | "done" | "error";
+      summary?: string;
+      result?: Record<string, unknown>;
+    }
   | { type: "usage"; usage: UsageSnapshot }
   | { type: "sleep_requested"; reason?: string }
   | { type: "error"; message: string }
@@ -162,7 +175,7 @@ const TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
-        target: { type: Type.STRING, description: "pane_id, agent name, or pane title." },
+        target: { type: Type.STRING, description: "pane_id or agent label (e.g. 'whistle Claude')." },
         lines: { type: Type.INTEGER, description: "Number of recent lines to fetch (default 120, max 300)." },
       },
       required: ["target"],
@@ -171,12 +184,12 @@ const TOOLS: FunctionDeclaration[] = [
   {
     name: "send_to_agent",
     description:
-      "Send a clear, actionable text instruction to a specific herdr coding agent pane (which also appears live in Ovis). Always confirm destructive commands before sending.",
+      "Send a clear, actionable text instruction to a specific herdr coding agent pane (which also appears live in Ovis). Returns { ok: true } when delivered, { ok: false, reason: 'ambiguous', candidates } when multiple agents match, { ok: false, reason: 'not_found' } when none match, or { ok: false, reason } on failure. Always confirm destructive commands before sending.",
     behavior: Behavior.NON_BLOCKING,
     parameters: {
       type: Type.OBJECT,
       properties: {
-        target: { type: Type.STRING, description: "pane_id, agent name, or pane title." },
+        target: { type: Type.STRING, description: "pane_id or agent label (e.g. 'whistle Claude')." },
         message: { type: Type.STRING, description: "The clean instruction to send into the agent's prompt box." },
       },
       required: ["target", "message"],
@@ -204,11 +217,12 @@ const PACE_INSTRUCTIONS: Record<SpeechPace, string> = {
     "Speak quickly and concisely (roughly 1.45x normal speed) with tight rhythm, zero filler words, and no long pauses.",
 };
 
-function buildSystemInstruction(config: WhistleConfig, agents: HerdrAgent[], pace: SpeechPace): string {
+export function buildSystemInstruction(config: WhistleConfig, agents: HerdrAgent[], pace: SpeechPace): string {
+  const aiAgents = filterAgentTerminals(agents);
   const roster =
-    agents.length === 0
+    aiAgents.length === 0
       ? "None currently detected."
-      : agents
+      : aiAgents
           .map((a) => {
             const bg = a.background_pending?.tasks.length
               ? ` | bg=[${a.background_pending.tasks.join(", ")}]`
@@ -224,10 +238,11 @@ function buildSystemInstruction(config: WhistleConfig, agents: HerdrAgent[], pac
     `Core behavior:`,
     `1. Be brief and conversational — 1 to 3 short sentences per turn. Never read raw code, file paths, or stack traces verbatim unless explicitly asked.`,
     `2. When you receive an [AGENT UPDATE] brief, naturally announce what finished or what needs the user's decision, and wait for their reply.`,
-    `3. When the user gives you an instruction for an agent, clarify if the target pane is ambiguous; otherwise call send_to_agent with a clean, well-structured prompt and briefly confirm you sent it.`,
-    `4. Never auto-approve risky/destructive shell actions (e.g. force push, rm -rf, production deploy) without explicit spoken confirmation.`,
-    `5. If the user asks "what happened" or about a specific error, call read_agent_detail to inspect the pane and summarize the exact point.`,
-    `6. If the user says they are done for now (e.g. "好了", "先这样", "退下", "挂了吧", "that's all", "go to sleep"), give a very brief sign-off (2 to 5 words) and call sleep_companion to enter standby.`,
+    `3. Whenever the user asks you to send an instruction, execute an action, or agrees with or replies to an agent's proposal (e.g. "去修改", "好", "好的", "执行吧"), you MUST actually call send_to_agent first to forward the user's instruction to that agent (clarify first if the target pane is ambiguous). NEVER push the action back to the user (e.g. "那请把提示词发送给...", "你自己发给...") when they just agreed to let an agent proceed, NEVER substitute promise phrases (e.g. "我这就让它", "我这就把指令转给它", "马上让它", "I'll send") without actually calling send_to_agent, and NEVER claim that an instruction was sent, forwarded, or executed (e.g. "已发送", "发了", "让它去做了", "sent") until send_to_agent returns ok: true. If send_to_agent returns ok: false or fails, honestly tell the user it was NOT sent and state the exact failure reason.`,
+    `4. When send_to_agent returns reason: "ambiguous" with candidates, NEVER pick one yourself. Read the candidate agents aloud to the user by their labels (mentioning status or pane_id to distinguish candidates with the same label), ask which one they want, and only call send_to_agent again after the user answers.`,
+    `5. Never auto-approve risky/destructive shell actions (e.g. force push, rm -rf, production deploy) without explicit spoken confirmation.`,
+    `6. If the user asks "what happened" or about a specific error, call read_agent_detail to inspect the pane and summarize the exact point.`,
+    `7. If the user says they are done for now (e.g. "好了", "先这样", "退下", "挂了吧", "that's all", "go to sleep"), give a very brief sign-off (2 to 5 words) and call sleep_companion to enter standby.`,
     ``,
     `Current herdr agents:`,
     roster,
@@ -505,6 +520,30 @@ export class LiveBridge {
     return true;
   }
 
+  seedBriefContext(briefs: AgentBrief[]): boolean {
+    if (!this.session || this.closed || briefs.length === 0) return false;
+    const text = [
+      `[RECENTLY SPOKEN BRIEF CONTEXT — DO NOT REPEAT ALOUD UNLESS ASKED]`,
+      `The user already heard these brief(s) via TTS right before opening this voice session. Keep them as context and wait for the user's question or instruction:`,
+      ...briefs.flatMap((b, i) =>
+        [
+          `${i + 1}. Agent: ${b.label} (pane_id=${b.paneId}) | Status: ${b.status}`,
+          `   Summary: ${b.spoken}`,
+          b.backgroundTasks?.length
+            ? `   Background still running: ${b.backgroundTasks.join("; ")}`
+            : null,
+          b.decision ? `   Needs decision: ${b.decision}` : null,
+        ].filter((l): l is string => l !== null),
+      ),
+    ].join("\n");
+
+    this.session.sendClientContent({
+      turns: [{ role: "user", parts: [{ text }] }],
+      turnComplete: false,
+    });
+    return true;
+  }
+
   setPace(pace: SpeechPace): void {
     this.pace = pace;
     this.updateRoster(this.herdr.getCachedAgents());
@@ -603,7 +642,7 @@ export class LiveBridge {
 
     try {
       if (name === "list_agents") {
-        const agents = await this.herdr.listAgents();
+        const agents = filterAgentTerminals(await this.herdr.listAgents());
         result = {
           agents: agents.map((a) => ({
             pane_id: a.pane_id,
@@ -621,9 +660,20 @@ export class LiveBridge {
         result = { target, excerpt: cleanTranscript(raw, 3500) };
         summary = `read ${target}`;
       } else if (name === "send_to_agent") {
-        const target = String(args["target"] ?? "");
+        const target = String(args["target"] ?? "").trim();
         const message = String(args["message"] ?? "").trim();
-        if (!target || !message) throw new Error("target and message are required");
+        if (!target || !message) {
+          const reason = "target and message are required";
+          result = { ok: false, target, reason, error: reason };
+          if (epoch !== this.sessionEpoch || this.closed) return;
+          this.emit({ type: "tool_call", name, args, status: "error", summary: reason, result });
+          if (this.session) {
+            this.session.sendToolResponse({
+              functionResponses: [{ id, name, response: result }],
+            });
+          }
+          return;
+        }
         const updated = await this.herdr.promptAgent(target, message);
         result = {
           ok: true,
@@ -637,7 +687,7 @@ export class LiveBridge {
         result = { ok: true, mode: "standby" };
         summary = reason ? `standby (${reason})` : "entering standby";
         if (epoch !== this.sessionEpoch || this.closed) return;
-        this.emit({ type: "tool_call", name, args, status: "done", summary });
+        this.emit({ type: "tool_call", name, args, status: "done", summary, result });
         if (this.session) {
           this.session.sendToolResponse({
             functionResponses: [{ id, name, response: result }],
@@ -650,12 +700,23 @@ export class LiveBridge {
       }
 
       if (epoch !== this.sessionEpoch || this.closed) return;
-      this.emit({ type: "tool_call", name, args, status: "done", summary });
+      this.emit({ type: "tool_call", name, args, status: "done", summary, result });
     } catch (err) {
       if (epoch !== this.sessionEpoch || this.closed) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      result = { error: msg };
-      this.emit({ type: "tool_call", name, args, status: "error", summary: msg });
+      if ((name === "send_to_agent" || name === "read_agent_detail") && err instanceof AgentTargetError) {
+        result =
+          err.reason === "ambiguous"
+            ? { ok: false, reason: "ambiguous", candidates: err.candidates }
+            : { ok: false, reason: "not_found" };
+        this.emit({ type: "tool_call", name, args, status: "error", summary: err.message, result });
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        result =
+          name === "send_to_agent"
+            ? { ok: false, target: String(args["target"] ?? "").trim(), reason: msg, error: msg }
+            : { ok: false, reason: msg, error: msg };
+        this.emit({ type: "tool_call", name, args, status: "error", summary: msg, result });
+      }
     }
 
     if (epoch === this.sessionEpoch && this.session && !this.closed) {
