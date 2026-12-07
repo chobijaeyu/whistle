@@ -652,9 +652,20 @@ export class LiveBridge {
         result = { target, excerpt: cleanTranscript(raw, 3500) };
         summary = `read ${target}`;
       } else if (name === "send_to_agent") {
-        const target = String(args["target"] ?? "");
+        const target = String(args["target"] ?? "").trim();
         const message = String(args["message"] ?? "").trim();
-        if (!target || !message) throw new Error("target and message are required");
+        if (!target || !message) {
+          const reason = "target and message are required";
+          result = { ok: false, target, reason, error: reason };
+          if (epoch !== this.sessionEpoch || this.closed) return;
+          this.emit({ type: "tool_call", name, args, status: "error", summary: reason, result });
+          if (this.session) {
+            this.session.sendToolResponse({
+              functionResponses: [{ id, name, response: result }],
+            });
+          }
+          return;
+        }
         const updated = await this.herdr.promptAgent(target, message);
         result = {
           ok: true,
@@ -685,7 +696,10 @@ export class LiveBridge {
     } catch (err) {
       if (epoch !== this.sessionEpoch || this.closed) return;
       const msg = err instanceof Error ? err.message : String(err);
-      result = { error: msg };
+      result =
+        name === "send_to_agent"
+          ? { ok: false, target: String(args["target"] ?? "").trim(), reason: msg, error: msg }
+          : { ok: false, reason: msg, error: msg };
       this.emit({ type: "tool_call", name, args, status: "error", summary: msg, result });
     }
 

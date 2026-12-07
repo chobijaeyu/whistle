@@ -395,7 +395,8 @@ export class HerdrCoreClient implements AgentRuntime {
       new Response(proc.stderr).text(),
     ]);
     if (code !== 0) {
-      throw new Error(stderr.trim() || stdout.trim() || `hc ${args[0]} exited with code ${code}`);
+      const detail = stderr.trim() || stdout.trim();
+      throw new Error(`hc ${args[0]} exited with code ${code}${detail ? `: ${detail}` : ""}`);
     }
     return stdout;
   }
@@ -484,14 +485,26 @@ export class HerdrCoreClient implements AgentRuntime {
   }
 
   async promptAgent(target: string, text: string): Promise<HerdrAgent | null> {
-    const resolved = this.getAgent(target)?.pane_id ?? target;
+    let matched = this.getAgent(target);
+    if (!matched) {
+      try {
+        await this.listAgents();
+      } catch {
+        // ignore refresh failure; check cache below
+      }
+      matched = this.getAgent(target);
+    }
+    if (!matched) {
+      throw new Error(`target not found: ${target}`);
+    }
+    const resolved = matched.pane_id;
     await this.runHc(["send", resolved, text]);
     try {
       await this.listAgents();
     } catch {
       // return cached snapshot if immediate refresh fails
     }
-    return this.agents.get(resolved) ?? null;
+    return this.agents.get(resolved) ?? matched;
   }
 
   start(listeners: HerdrListeners): void {

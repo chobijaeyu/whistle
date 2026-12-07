@@ -352,4 +352,28 @@ describe("background-only turn completion detection (hc 0.1.23 + Claude Code)", 
     expect(maxInFlight).toBeLessThanOrEqual(3);
     expect(maxInFlight).toBe(3);
   });
+
+  test("promptAgent rejects unknown target without invoking hc send and propagates hc send failure", async () => {
+    const calls: string[][] = [];
+    const client = new HerdrCoreClient("hc", {
+      runHc: async (args) => {
+        calls.push(args);
+        if (args[0] === "ls") {
+          return JSON.stringify({
+            terminals: [{ address: "t1", agent: "claude-code", cwd: "/tmp/whistle", state: "live", status: "idle", turn: 1 }],
+          });
+        }
+        if (args[0] === "send") {
+          throw new Error("hc send exited with code 1: pane not writable");
+        }
+        throw new Error(`unexpected args: ${args.join(" ")}`);
+      },
+    });
+
+    await expect(client.promptAgent("nonexistent", "hello")).rejects.toThrow("target not found: nonexistent");
+    expect(calls.some((c) => c[0] === "send")).toBe(false);
+
+    await expect(client.promptAgent("t1", "run test")).rejects.toThrow("hc send exited with code 1: pane not writable");
+    expect(calls.some((c) => c[0] === "send" && c[1] === "t1")).toBe(true);
+  });
 });

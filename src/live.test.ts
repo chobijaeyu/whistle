@@ -380,7 +380,56 @@ describe("LiveBridge session ownership and lifecycle", () => {
       args: { target: "t1", message: "" },
       status: "error",
       summary: "target and message are required",
-      result: { error: "target and message are required" },
+      result: {
+        ok: false,
+        target: "t1",
+        reason: "target and message are required",
+        error: "target and message are required",
+      },
+    });
+    bridge.close();
+  });
+
+  test("send_to_agent returns explicit ok:false and reason when runtime rejects target or hc send fails", async () => {
+    const { ai, handles } = createMockGenAI();
+    const events: LiveOutboundEvent[] = [];
+    const runtime: AgentRuntime = {
+      ...makeStubRuntime(),
+      promptAgent: async (target) => {
+        if (target === "missing-pane") {
+          throw new Error("target not found: missing-pane");
+        }
+        throw new Error("hc send exited with code 1: terminal closed");
+      },
+    };
+
+    const bridge = new LiveBridge(ai, makeTestConfig(), runtime, (e) => events.push(e));
+    await bridge.connect();
+
+    handles[0]!.callbacks.onmessage?.({
+      toolCall: {
+        functionCalls: [
+          { id: "c-miss", name: "send_to_agent", args: { target: "missing-pane", message: "hello" } },
+          { id: "c-exit", name: "send_to_agent", args: { target: "t1", message: "run test" } },
+        ],
+      },
+    } as unknown as LiveServerMessage);
+    await Bun.sleep(10);
+
+    const responses = handles[0]!.sentToolResponses.flatMap(
+      (r) => (r as { functionResponses: Array<{ id: string; response: Record<string, unknown> }> }).functionResponses,
+    );
+    expect(responses.find((r) => r.id === "c-miss")?.response).toEqual({
+      ok: false,
+      target: "missing-pane",
+      reason: "target not found: missing-pane",
+      error: "target not found: missing-pane",
+    });
+    expect(responses.find((r) => r.id === "c-exit")?.response).toEqual({
+      ok: false,
+      target: "t1",
+      reason: "hc send exited with code 1: terminal closed",
+      error: "hc send exited with code 1: terminal closed",
     });
     bridge.close();
   });
