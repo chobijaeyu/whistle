@@ -1045,4 +1045,63 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
 
     hub.removeClient(tab);
   });
+
+  test("B2: recognizes recent successful send_to_agent within 30s across split turns without masking new failures", async () => {
+    let clock = 1_000_000;
+    const entries: HistoryEventPayload[] = [];
+    const history: HistoryWriter = { append: (entry) => entries.push(entry) };
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({
+      cooldownSec: 0,
+      pendingBriefs: new PendingBriefQueue(20),
+      createBridge: factory,
+      history,
+      now: () => clock,
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    await hub.openLiveForClient(tab);
+
+    // 11:12:30 — Turn 1: send_to_agent succeeds, turn completes before the confirmation sentence.
+    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t4v", message: "去修改" }, status: "running" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t4v", message: "去修改" },
+      status: "done",
+      summary: "sent to personal-context-server Claude",
+      result: { ok: true, pane_id: "t4v", label: "personal-context-server Claude", sent: "去修改" },
+    });
+    created[0]!.emit({ type: "turn_complete" });
+
+    // 11:12:40 (+10s, within 30s window) — Turn 2: model says '指令已发送' -> must NOT false-warn.
+    clock += 10_000;
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "指令已发送。" });
+    created[0]!.emit({ type: "turn_complete" });
+    expect(entries.filter((e) => e.type === "warning").length).toBe(0);
+
+    // H3 + B2: a new failure in Turn 3 (+5s) MUST still warn even though Turn 1 succeeded 15s ago.
+    clock += 5_000;
+    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t4w", message: "check" }, status: "running" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t4w", message: "check" },
+      status: "error",
+      summary: "hc send exited with code 1",
+      result: { ok: false, target: "t4w", reason: "hc send exited with code 1" },
+    });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "已经发过去了。" });
+    created[0]!.emit({ type: "turn_complete" });
+    expect(entries.filter((e) => e.type === "warning").length).toBe(1);
+
+    // After 30s window expires (+35s since last success) -> claiming sent without a new call DOES warn.
+    clock += 35_000;
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "指令已发送。" });
+    created[0]!.emit({ type: "turn_complete" });
+    expect(entries.filter((e) => e.type === "warning").length).toBe(2);
+
+    hub.removeClient(tab);
+  });
 });

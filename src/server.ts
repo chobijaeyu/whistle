@@ -211,6 +211,7 @@ export interface ClientSocketData {
   turnAssistantTranscript: string;
   turnSendToAgentAttempts: TurnSendAttempt[];
   turnSendOutcomes: Map<string, TurnSendAttempt>;
+  recentSuccessfulSends: TurnSendAttempt[];
 }
 
 export interface VoiceClient {
@@ -243,6 +244,7 @@ export function createClientSocketData(pace: SpeechPace, lastActiveSeq = 0): Cli
     turnAssistantTranscript: "",
     turnSendToAgentAttempts: [],
     turnSendOutcomes: new Map(),
+    recentSuccessfulSends: [],
   };
 }
 
@@ -419,6 +421,7 @@ export interface VoiceCoordinatorOptions {
 const RECENT_BRIEF_CONTEXT_TTL_MS = 10 * 60 * 1000;
 const MAX_RECENT_SPOKEN_BRIEFS = 5;
 const DEFAULT_BRIEF_SPEAK_TIMEOUT_MS = 90_000;
+const RECENT_SEND_SUCCESS_WINDOW_MS = 30_000;
 
 export class VoiceCoordinator {
   readonly clients = new Set<VoiceClient>();
@@ -463,11 +466,17 @@ export class VoiceCoordinator {
     ws.data.turnSendOutcomes.clear();
   }
 
+  private pruneRecentSuccessfulSends(ws: VoiceClient): void {
+    const cutoff = this.now() - RECENT_SEND_SUCCESS_WINDOW_MS;
+    ws.data.recentSuccessfulSends = ws.data.recentSuccessfulSends.filter((a) => (a.timestamp ?? 0) >= cutoff);
+  }
+
   private checkTurnActionConsistency(ws: VoiceClient): void {
     const assistantText = ws.data.turnAssistantTranscript.trim();
     const attempts = [...ws.data.turnSendToAgentAttempts];
     const outcomes = [...ws.data.turnSendOutcomes.values()];
     this.resetTurnActionTracking(ws);
+    this.pruneRecentSuccessfulSends(ws);
 
     if (!assistantText) return;
     const claim = detectActionClaim(assistantText);
@@ -475,7 +484,8 @@ export class VoiceCoordinator {
 
     const failedOutcomes = outcomes.filter((a) => !a.ok);
     const succeededOutcomes = outcomes.filter((a) => a.ok);
-    if (failedOutcomes.length === 0 && succeededOutcomes.length > 0) return;
+    const hasRecentSuccess = ws.data.recentSuccessfulSends.length > 0;
+    if (failedOutcomes.length === 0 && (succeededOutcomes.length > 0 || hasRecentSuccess)) return;
 
     const failedSummary = failedOutcomes
       .map((f) => `${f.target ?? f.paneId ?? "未知目标"}（${f.reason ?? "未知原因"}）`)
@@ -510,6 +520,7 @@ export class VoiceCoordinator {
   removeClient(ws: VoiceClient): void {
     this.flushTranscripts(ws);
     this.resetTurnActionTracking(ws);
+    ws.data.recentSuccessfulSends = [];
     this.clearTimers(ws);
     ws.data.liveGen += 1;
     ws.data.connecting = false;
@@ -592,6 +603,7 @@ export class VoiceCoordinator {
   enterStandby(ws: VoiceClient, reason?: string): void {
     this.flushTranscripts(ws);
     this.resetTurnActionTracking(ws);
+    ws.data.recentSuccessfulSends = [];
     this.clearTimers(ws);
     ws.data.activeToolCount = 0;
     ws.data.connecting = false;
@@ -860,6 +872,10 @@ export class VoiceCoordinator {
           ws.data.turnSendToAgentAttempts.push(attempt);
           const key = (target || paneId || "__unknown__").toLowerCase();
           ws.data.turnSendOutcomes.set(key, attempt);
+          if (ok) {
+            this.pruneRecentSuccessfulSends(ws);
+            ws.data.recentSuccessfulSends.push(attempt);
+          }
         }
         this.history?.append({
           type: "tool_call",
@@ -917,6 +933,7 @@ export class VoiceCoordinator {
     } else if (event.type === "live_closed") {
       this.flushTranscripts(ws);
       this.resetTurnActionTracking(ws);
+      ws.data.recentSuccessfulSends = [];
       this.clearTimers(ws);
       ws.data.bridge = null;
       ws.data.connecting = false;
