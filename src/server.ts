@@ -163,12 +163,28 @@ const NEGATED_ACTION_RE =
 const ACTION_COMPLETION_CLAIM_RE =
   /(?:已发送|已经发送|已经发给|已发给|发给了|发过去了|已经发过去了|发出去了|发给[^，。！？\n]{1,16}了|已经发了|(?<![开触引爆挥颁转研])发了|让[它他]去?执行了|让[它他]去做了|叫[它他]去?(?:做|执行)了|已执行|已经执行|已转达|已经转达|已下发|已经下发|\b(?:sent|dispatched|forwarded)\b)/i;
 
-export function detectActionCompletionClaim(text: string): string | null {
+const ACTION_PROMISE_CLAIM_RE =
+  /(?:(?:我)?这就(?:去|让|发|转达|通知|告诉|叫)|马上(?:去|让|发|转达|通知|告诉|叫)|立刻(?:去|让|发|转达|叫)|我现在就(?:去|让|发|转达|叫)|我去(?:让|发|告诉|通知|叫)[它他]|\b(?:i(?:'ll| will)|let me)\s+(?:send|dispatch|forward|tell|ask|have)\b)/i;
+
+export interface ActionClaimMatch {
+  kind: "completed" | "promised";
+  phrase: string;
+}
+
+export function detectActionClaim(text: string): ActionClaimMatch | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
   if (NEGATED_ACTION_RE.test(trimmed)) return null;
-  const match = ACTION_COMPLETION_CLAIM_RE.exec(trimmed);
-  return match ? match[0] : null;
+  const completed = ACTION_COMPLETION_CLAIM_RE.exec(trimmed);
+  if (completed) return { kind: "completed", phrase: completed[0] };
+  const promised = ACTION_PROMISE_CLAIM_RE.exec(trimmed);
+  if (promised) return { kind: "promised", phrase: promised[0] };
+  return null;
+}
+
+export function detectActionCompletionClaim(text: string): string | null {
+  const match = detectActionClaim(text);
+  return match && match.kind === "completed" ? match.phrase : null;
 }
 
 export interface ClientSocketData {
@@ -454,8 +470,8 @@ export class VoiceCoordinator {
     this.resetTurnActionTracking(ws);
 
     if (!assistantText) return;
-    const matchedPhrase = detectActionCompletionClaim(assistantText);
-    if (!matchedPhrase) return;
+    const claim = detectActionClaim(assistantText);
+    if (!claim) return;
 
     const failedOutcomes = outcomes.filter((a) => !a.ok);
     const succeededOutcomes = outcomes.filter((a) => a.ok);
@@ -465,16 +481,21 @@ export class VoiceCoordinator {
       .map((f) => `${f.target ?? f.paneId ?? "未知目标"}（${f.reason ?? "未知原因"}）`)
       .join("、");
     const message =
-      failedOutcomes.length > 0
-        ? `模型回复似乎表示已发送，但本轮有 send_to_agent 调用失败：${failedSummary}，相关指令并未送达。`
-        : `模型回复似乎表示已发送，但本轮没有成功的 send_to_agent 调用，指令可能并未送达。`;
+      claim.kind === "promised"
+        ? failedOutcomes.length > 0
+          ? `模型许诺要发送指令但未成功执行，本轮有 send_to_agent 调用失败：${failedSummary}，相关指令并未送达。`
+          : `模型许诺要发送指令但未实际执行，本轮没有调用 send_to_agent，指令并未发出。`
+        : failedOutcomes.length > 0
+          ? `模型声称已发送，但本轮有 send_to_agent 调用失败：${failedSummary}，相关指令并未送达。`
+          : `模型声称已发送，但本轮没有成功的 send_to_agent 调用，指令可能并未送达。`;
 
     this.history?.append({
       type: "warning",
       kind: "unverified_send_claim",
       message,
       details: {
-        matchedPhrase,
+        claimKind: claim.kind,
+        matchedPhrase: claim.phrase,
         assistantText,
         sendAttempts: attempts,
       },

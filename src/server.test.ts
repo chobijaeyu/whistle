@@ -999,4 +999,50 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
       app.stop();
     }
   });
+
+  test("B1: warns with promise-specific wording when model promises action ('我这就让...') without calling send_to_agent", async () => {
+    const entries: HistoryEventPayload[] = [];
+    const history: HistoryWriter = { append: (entry) => entries.push(entry) };
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({
+      cooldownSec: 0,
+      pendingBriefs: new PendingBriefQueue(20),
+      createBridge: factory,
+      history,
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    await hub.openLiveForClient(tab);
+
+    // Real session dialogue sample (11:11:57-11:12:03): user agrees to proposal, model promises without tool call.
+    created[0]!.emit({ type: "transcript", role: "user", text: "去修改" });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "我这就让 Gemini 接手，把这个问题修好。" });
+    created[0]!.emit({ type: "turn_complete" });
+
+    const promiseWarnings = entries.filter((e) => e.type === "warning");
+    expect(promiseWarnings.length).toBe(1);
+    const promiseMsg = promiseWarnings[0] && promiseWarnings[0].type === "warning" ? promiseWarnings[0].message : "";
+    expect(promiseMsg).toContain("许诺");
+    expect(promiseMsg).not.toContain("表示已发送");
+
+    // Contrast with completion claim wording ("已完成"/"已发送")
+    created[0]!.emit({ type: "transcript", role: "user", text: "发了吗" });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "指令已发送。" });
+    created[0]!.emit({ type: "turn_complete" });
+
+    const allWarnings = entries.filter((e) => e.type === "warning");
+    expect(allWarnings.length).toBe(2);
+    const completedMsg = allWarnings[1] && allWarnings[1].type === "warning" ? allWarnings[1].message : "";
+    expect(completedMsg).toContain("已发送");
+    expect(completedMsg).not.toContain("许诺");
+
+    // English promise phrase also triggers promise warning
+    created[0]!.emit({ type: "transcript", role: "user", text: "tell codex to run lint" });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "Sure, I'll send that to Codex right away." });
+    created[0]!.emit({ type: "turn_complete" });
+    expect(entries.filter((e) => e.type === "warning").length).toBe(3);
+
+    hub.removeClient(tab);
+  });
 });
