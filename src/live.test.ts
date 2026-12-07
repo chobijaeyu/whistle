@@ -1,10 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { MediaModality, type GoogleGenAI, type LiveServerMessage, type Session } from "@google/genai";
 import { loadConfig } from "./config.ts";
 import { HerdrCoreClient, mapHcTerminal, type HcTerminalRow } from "./herdr-core.ts";
 import type { AgentRuntime, HerdrAgent } from "./herdr.ts";
+import type { HistoryEventPayload } from "./history.ts";
+import { PaneBriefs } from "./pane-briefs.ts";
+import { createClientSocketData, PendingBriefQueue, VoiceCoordinator } from "./server.ts";
 import {
   LIVE_RATES_PER_M,
   LiveBridge,
@@ -105,6 +108,142 @@ function createMockGenAI(
 
   return { ai, handles, connectCalls, createHandle };
 }
+
+describe("ask_about_agent", () => {
+  test("Live instructions require a spoken lookup, a grounded answer, and consent before forwarding", async () => {
+    const { ai, connectCalls } = createMockGenAI();
+    const bridge = new LiveBridge(ai, makeTestConfig(), makeStubRuntime(), () => {});
+    await bridge.connect();
+    try {
+      const config = connectCalls[0]!.config!;
+      const prompt = String(config.systemInstruction);
+      expect(prompt).toContain("简报已明确回答");
+      expect(prompt).toMatch(/简报以外[^\n]*我查一下[^\n]*ask_about_agent/);
+      expect(prompt).toContain("不准凭印象回答");
+      expect(prompt).toMatch(/sufficient:false[^\n]*要我让 <称呼> 查一下吗？/);
+      expect(prompt).toMatch(/用户明确同意后[^\n]*send_to_agent[^\n]*suggested_question/);
+      expect(prompt).toMatch(/只[^\n]*原文[^\n]*不需要整理[^\n]*read_agent_detail/);
+      const tools = config.tools as Array<{ functionDeclarations: Array<{ name: string; description: string }> }>;
+      const rawTool = tools[0]!.functionDeclarations.find((tool) => tool.name === "read_agent_detail");
+      expect(rawTool?.description).toContain("verbatim");
+    } finally {
+      bridge.close();
+    }
+  });
+
+  function fixtureRuntime(read: () => string) {
+    const roster = readFileSync(join(import.meta.dir, "fixtures", "hc-ls.json"), "utf8");
+    const runHc = mock(async (args: string[]) => {
+      switch (args[0]) {
+        case "ls": return roster;
+        case "get": return "{}";
+        case "read": return read();
+        default: throw new Error(`unexpected hc command: ${args[0]}`);
+      }
+    });
+    return { runtime: new HerdrCoreClient("hc", { runHc }), runHc };
+  }
+
+  async function ask(handle: MockSessionHandle, target: string, question: string) {
+    const name = "ask_about_agent";
+    const id = `ask-${handle.sentToolResponses.length}`;
+    handle.callbacks.onmessage?.({
+      toolCall: { functionCalls: [{ id, name, args: { target, question } }] },
+    } as unknown as LiveServerMessage);
+    await Bun.sleep(0);
+    const last = handle.sentToolResponses.at(-1) as {
+      functionResponses: Array<{ id: string; response: Record<string, unknown> }>;
+    };
+    expect(last.functionResponses[0]?.id).toBe(id);
+    return last.functionResponses[0]!.response;
+  }
+
+  test("「提示词是什么」 returns the agent's wording to Live after the spoken brief and records the answer", async () => {
+    const spoken = "已经写好给 Gemini 的修复提示词";
+    const question = "提示词是什么";
+    const quote = "请修复发送成功却误报失败的问题，并补上回归测试。";
+    let raw = `\u001b[32m提示词：${quote}\u001b[0m\n────`;
+    const { runtime, runHc } = fixtureRuntime(() => raw);
+    const agents = await runtime.listAgents();
+    const config = makeTestConfig();
+    const { ai, handles, connectCalls } = createMockGenAI();
+    const generateContent = mock(async (req: { contents: string; model: string }) => {
+      if (req.contents.includes("Recent terminal output:")) return { text: JSON.stringify({ spoken }) };
+      const evidence = JSON.parse(req.contents);
+      const answer = evidence.transcript.split("提示词：")[1];
+      return { text: JSON.stringify({ answer, sufficient: true }) };
+    });
+    Object.assign(ai, { models: { generateContent } });
+    const panes = new PaneBriefs(ai, config, runtime);
+    const brief = await panes.generate(agents.find((a) => a.pane_id === "t4v")!, "done");
+    raw = "终端已经滚动到下一轮";
+    const history: HistoryEventPayload[] = [];
+    const hub = new VoiceCoordinator({
+      cooldownSec: 0, pendingBriefs: new PendingBriefQueue(),
+      createBridge: (emit, options) => new LiveBridge(ai, config, runtime, emit, { ...options, paneBriefs: panes }),
+      history: { append: (event) => history.push(event) },
+    });
+    const ws = { data: createClientSocketData("normal"), send: () => {} };
+    hub.addClient(ws);
+    ws.data.recentSpokenBriefs = [brief];
+    await hub.openLiveForClient(ws);
+    try {
+      const session = handles[0]!;
+      expect(JSON.stringify(session.sentClientContent)).toContain(spoken);
+      expect(JSON.stringify(session.sentClientContent)).not.toContain(quote);
+      hub.handleText(ws, question);
+      const result = await ask(session, "personal-context-server Claude", question);
+      expect(result).toEqual({ ok: true, sufficient: true, answer: quote });
+      const request = generateContent.mock.calls[1]![0];
+      expect(request.model).toBe(config.summaryModel);
+      expect(JSON.parse(request.contents)).toMatchObject({ question, brief: { spoken }, transcript: `提示词：${quote}` });
+      expect(runHc.mock.calls.filter(([args]) => args[0] === "read")).toHaveLength(1);
+      expect(history).toContainEqual({
+        type: "tool_call", name: "ask_about_agent", args: { target: "personal-context-server Claude", question },
+        status: "done", summary: expect.any(String), result,
+      });
+      expect(connectCalls[0]?.config?.tools).toMatchObject([{ functionDeclarations: expect.arrayContaining([
+        expect.objectContaining({ name: "ask_about_agent", behavior: "NON_BLOCKING" }),
+      ]) }]);
+    } finally {
+      hub.removeClient(ws);
+    }
+  });
+
+  test("ambiguous labels and shells return before reading, a new pane uses a fresh excerpt and suggests a question", async () => {
+    const { runtime, runHc } = fixtureRuntime(() => "开头" + "文".repeat(14000) + "结尾");
+    const question = "为什么失败？";
+    const suggestion = "请检查失败的原因。";
+    const generateContent = mock(async (_req: { contents: string }) => ({
+      text: JSON.stringify({ answer: "原文没有提到原因。", sufficient: false, suggested_question: suggestion }),
+    }));
+    const { ai, handles } = createMockGenAI();
+    Object.assign(ai, { models: { generateContent } });
+    const bridge = new LiveBridge(ai, makeTestConfig(), runtime, () => {});
+    await bridge.connect();
+    try {
+      const session = handles[0]!;
+      expect(await ask(session, "daily-work Claude", question)).toMatchObject({
+        ok: false, reason: "ambiguous", candidates: [{ pane_id: "t4n" }, { pane_id: "t4w" }],
+      });
+      expect(await ask(session, "t2q", question)).toEqual({ ok: false, reason: "not_found" });
+      expect(await ask(session, "t4v", " ")).toMatchObject({ ok: false });
+      expect(await ask(session, "t4v", question)).toEqual({
+        ok: true, answer: "原文没有提到原因。", sufficient: false, suggested_question: suggestion,
+      });
+      const calls = runHc.mock.calls.map(([args]) => args);
+      expect(calls.filter(([cmd]) => cmd === "read" || cmd === "send")).toEqual([["read", "t4v", "--lines", "400"]]);
+      expect(generateContent).toHaveBeenCalledTimes(1);
+      const { transcript, brief } = JSON.parse(generateContent.mock.calls[0]![0].contents);
+      expect(brief).toBeNull();
+      expect(transcript).toStartWith("开头");
+      expect(transcript).toEndWith("结尾");
+      expect(transcript.length).toBeLessThanOrEqual(12000);
+    } finally {
+      bridge.close();
+    }
+  });
+});
 
 describe("UsageTracker", () => {
   test("accumulates modality tokens and calculates Gemini 4 Live paid-tier cost", () => {
