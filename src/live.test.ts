@@ -445,6 +445,10 @@ describe("LiveBridge session ownership and lifecycle", () => {
     expect(prompt).toContain("ok: true");
     expect(prompt).toContain("ok: false");
     expect(prompt).toContain("exact failure reason");
+    expect(prompt).toContain('reason: "ambiguous"');
+    expect(prompt).toContain("NEVER pick one yourself");
+    expect(prompt).toContain("by their labels");
+    expect(prompt).toContain("after the user answers");
 
     const { ai, connectCalls } = createMockGenAI();
     const bridge = new LiveBridge(ai, config, makeStubRuntime(), () => {});
