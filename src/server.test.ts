@@ -163,6 +163,30 @@ describe("PendingBriefQueue", () => {
     q.requeueIfAbsent([makeBrief("t1", "stale-t1"), makeBrief("t2", "failed-t2")]);
     expect(q.peekAll().map((b) => `${b.paneId}:${b.spoken}`)).toEqual(["t2:failed-t2", "t1:newer-t1"]);
   });
+
+  test("M3: preserves decision/blocked brief when a newer non-decision brief arrives for the same pane", () => {
+    const q = new PendingBriefQueue(5);
+    const blocked = makeBrief("t1", "需要确认是否删除", { status: "blocked", decision: "是否删除旧表？" });
+    const doneFollowup = makeBrief("t1", "后台日志刷新完成", { status: "done", decision: null });
+    const doneFollowup2 = makeBrief("t1", "后台日志再次刷新", { status: "done", decision: null });
+
+    q.enqueue(blocked);
+    q.enqueue(doneFollowup);
+    q.enqueue(doneFollowup2);
+
+    const items = q.peekAll();
+    expect(items.some((b) => b.decision === "是否删除旧表？")).toBe(true);
+    expect(items.filter((b) => b.paneId === "t1").map((b) => b.spoken)).toEqual([
+      "需要确认是否删除",
+      "后台日志再次刷新",
+    ]);
+
+    const newerBlocked = makeBrief("t1", "新的审批请求", { status: "blocked", decision: "是否发布？" });
+    q.enqueue(newerBlocked);
+    expect(q.peekAll().filter((b) => b.paneId === "t1" && b.decision).map((b) => b.decision)).toEqual([
+      "是否发布？",
+    ]);
+  });
 });
 
 describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session ownership", () => {

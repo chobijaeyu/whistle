@@ -60,9 +60,14 @@ export class BriefGate {
   }
 }
 
+function isDecisionBrief(brief: Pick<AgentBrief, "status" | "decision">): boolean {
+  return brief.status === "blocked" || Boolean(brief.decision?.trim());
+}
+
 /**
  * Bounded, pane-deduplicated queue for briefs generated while no client is active or armed in standby.
- * Newer briefs for the same pane supersede older ones so the user always hears the latest state.
+ * Newer briefs for the same pane supersede older ones of the same urgency class, while never letting
+ * a non-decision brief overwrite an existing blocked/needs-decision brief for that pane.
  */
 export class PendingBriefQueue {
   private readonly items: AgentBrief[] = [];
@@ -72,15 +77,28 @@ export class PendingBriefQueue {
     this.maxSize = maxSize;
   }
 
+  private trimToMaxSize(): void {
+    while (this.items.length > this.maxSize) {
+      const nonDecisionIdx = this.items.findIndex((b) => !isDecisionBrief(b));
+      if (nonDecisionIdx !== -1) {
+        this.items.splice(nonDecisionIdx, 1);
+      } else {
+        this.items.shift();
+      }
+    }
+  }
+
   enqueue(brief: AgentBrief): void {
-    const existingIdx = this.items.findIndex((b) => b.paneId === brief.paneId);
-    if (existingIdx !== -1) {
-      this.items.splice(existingIdx, 1);
+    const incomingDecision = isDecisionBrief(brief);
+    for (let i = this.items.length - 1; i >= 0; i--) {
+      const existing = this.items[i]!;
+      if (existing.paneId !== brief.paneId) continue;
+      // Preserve an older blocked/decision brief when a non-decision brief arrives for the same pane.
+      if (isDecisionBrief(existing) && !incomingDecision) continue;
+      this.items.splice(i, 1);
     }
     this.items.push(brief);
-    while (this.items.length > this.maxSize) {
-      this.items.shift();
-    }
+    this.trimToMaxSize();
   }
 
   drain(): AgentBrief[] {
@@ -90,12 +108,14 @@ export class PendingBriefQueue {
   requeueIfAbsent(briefs: AgentBrief[]): void {
     for (let i = briefs.length - 1; i >= 0; i--) {
       const brief = briefs[i]!;
-      if (this.items.some((b) => b.paneId === brief.paneId)) continue;
+      const briefIsDecision = isDecisionBrief(brief);
+      const hasSameClass = this.items.some(
+        (b) => b.paneId === brief.paneId && (isDecisionBrief(b) || !briefIsDecision),
+      );
+      if (hasSameClass) continue;
       this.items.unshift(brief);
     }
-    while (this.items.length > this.maxSize) {
-      this.items.shift();
-    }
+    this.trimToMaxSize();
   }
 
   size(): number {
