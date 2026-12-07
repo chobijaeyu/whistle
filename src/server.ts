@@ -72,13 +72,22 @@ function isDecisionBrief(brief: Pick<AgentBrief, "status" | "decision">): boolea
 export class PendingBriefQueue {
   private readonly items: AgentBrief[] = [];
   private readonly maxSize: number;
+  private readonly now: () => number;
 
-  constructor(maxSize = 20) {
+  constructor(maxSize = 20, now: () => number = Date.now) {
     this.maxSize = maxSize;
+    this.now = now;
   }
 
   private trimToMaxSize(): void {
+    if (this.items.length <= this.maxSize) return;
+    const now = this.now();
     while (this.items.length > this.maxSize) {
+      const expiredIdx = this.items.findIndex((b) => isBriefTooOldToSpeak(b, now));
+      if (expiredIdx !== -1) {
+        this.items.splice(expiredIdx, 1);
+        continue;
+      }
       const nonDecisionIdx = this.items.findIndex((b) => !isDecisionBrief(b));
       if (nonDecisionIdx !== -1) {
         this.items.splice(nonDecisionIdx, 1);
@@ -751,11 +760,14 @@ export class VoiceCoordinator {
   }
 
   private recordRecentSpokenBrief(ws: VoiceClient, brief: AgentBrief): void {
-    const idx = ws.data.recentSpokenBriefs.findIndex((b) => b.paneId === brief.paneId);
-    if (idx !== -1) ws.data.recentSpokenBriefs.splice(idx, 1);
     ws.data.recentSpokenBriefs.push(brief);
     while (ws.data.recentSpokenBriefs.length > MAX_RECENT_SPOKEN_BRIEFS) {
-      ws.data.recentSpokenBriefs.shift();
+      const nonDecisionIdx = ws.data.recentSpokenBriefs.findIndex((b) => !isDecisionBrief(b));
+      if (nonDecisionIdx !== -1) {
+        ws.data.recentSpokenBriefs.splice(nonDecisionIdx, 1);
+      } else {
+        ws.data.recentSpokenBriefs.shift();
+      }
     }
   }
 

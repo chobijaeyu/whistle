@@ -1272,4 +1272,64 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
 
     hub.removeClient(tab);
   });
+
+  test("M3 (review2): preserves spoken decision brief in Live seed context and evicts expired (>2h) decisions before fresh briefs", async () => {
+    let clock = 50_000_000;
+    const queue = new PendingBriefQueue(20, () => clock);
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({
+      cooldownSec: 25,
+      pendingBriefs: queue,
+      createBridge: factory,
+      now: () => clock,
+      synthesizeSpeech: async () => ({ data: "AUDIO", mimeType: "audio/pcm;rate=24000" }),
+    });
+
+    // (a) Same pane has a decision brief + a normal done brief spoken together -> Live seedBriefContext must keep the decision!
+    const tab = makeClient();
+    hub.addClient(tab);
+    tab.data.armed = true;
+    tab.data.voiceMode = "standby";
+
+    const decisionBrief = makeBrief("t1", "需要确认合并 PR", {
+      status: "blocked",
+      decision: "是否立即合并 PR？",
+      timestamp: clock,
+    });
+    const normalBrief = makeBrief("t1", "后台日志刷新完成", {
+      status: "done",
+      decision: null,
+      timestamp: clock + 1000,
+    });
+
+    await hub.speakBriefsToClient(tab, [decisionBrief, normalBrief]);
+    await hub.openLiveForClient(tab);
+    expect(created.length).toBe(1);
+    const seeded = created[0]!.seededContexts.flat();
+    expect(seeded.some((b) => b.decision === "是否立即合并 PR？")).toBe(true);
+    expect(seeded.length).toBe(2);
+
+    // (b) 20 expired (>2h) decision briefs in PendingBriefQueue must NOT evict a newly arrived fresh brief.
+    const expiredTs = clock - 2 * 60 * 60 * 1000 - 10_000;
+    for (let i = 0; i < 20; i++) {
+      queue.enqueue(
+        makeBrief(`old-${i}`, `过期决定 ${i}`, {
+          status: "blocked",
+          decision: `旧决定 ${i}`,
+          timestamp: expiredTs,
+        }),
+      );
+    }
+    expect(queue.size()).toBe(20);
+
+    const freshBrief = makeBrief("fresh-1", "刚刚完成的任务", {
+      status: "done",
+      decision: null,
+      timestamp: clock,
+    });
+    queue.enqueue(freshBrief);
+    expect(queue.peekAll().some((b) => b.paneId === "fresh-1")).toBe(true);
+
+    hub.removeClient(tab);
+  });
 });
