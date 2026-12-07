@@ -587,4 +587,66 @@ describe("LiveBridge session ownership and lifecycle", () => {
     expect(sendCalls).toEqual([["send", "t4v", "check status"]]);
     bridge.close();
   });
+
+  test("M2: read_agent_detail returns ambiguous with candidates or not_found without reading, and reads only on unique match", async () => {
+    const hcLsRaw = readFileSync(join(import.meta.dir, "fixtures", "hc-ls.json"), "utf8");
+    const readCalls: string[][] = [];
+    const client = new HerdrCoreClient("hc", {
+      runHc: async (args) => {
+        if (args[0] === "ls") return hcLsRaw;
+        if (args[0] === "get") {
+          return JSON.stringify({
+            address: args[1],
+            state: "live",
+            turn: 822,
+            status: { app: "claude-code", state: "working", msg: "Running task" },
+            records: {},
+          });
+        }
+        if (args[0] === "read") {
+          readCalls.push(args);
+          return `output from ${args[1]}`;
+        }
+        throw new Error(`unexpected args: ${args.join(" ")}`);
+      },
+    });
+    await client.listAgents();
+
+    const { ai, handles } = createMockGenAI();
+    const bridge = new LiveBridge(ai, makeTestConfig(), client, () => {});
+    await bridge.connect();
+
+    handles[0]!.callbacks.onmessage?.({
+      toolCall: {
+        functionCalls: [
+          { id: "r-amb", name: "read_agent_detail", args: { target: "daily-work Claude", lines: 80 } },
+          { id: "r-shell", name: "read_agent_detail", args: { target: "kasumi", lines: 80 } },
+          { id: "r-ok", name: "read_agent_detail", args: { target: "personal-context-server", lines: 80 } },
+        ],
+      },
+    } as unknown as LiveServerMessage);
+    await Bun.sleep(20);
+
+    const responses = handles[0]!.sentToolResponses.flatMap(
+      (r) => (r as { functionResponses: Array<{ id: string; response: Record<string, unknown> }> }).functionResponses,
+    );
+    expect(responses.find((r) => r.id === "r-amb")?.response).toEqual({
+      ok: false,
+      reason: "ambiguous",
+      candidates: [
+        { pane_id: "t4n", label: "daily-work Claude", status: "working", cwd: "/Users/yu/bravestudio/daily-work" },
+        { pane_id: "t4w", label: "daily-work Claude", status: "done", cwd: "/Users/yu/bravestudio/daily-work" },
+      ],
+    });
+    expect(responses.find((r) => r.id === "r-shell")?.response).toEqual({
+      ok: false,
+      reason: "not_found",
+    });
+    expect(responses.find((r) => r.id === "r-ok")?.response).toEqual({
+      target: "personal-context-server",
+      excerpt: "output from t4v",
+    });
+    expect(readCalls).toEqual([["read", "t4v", "--lines", "80"]]);
+    bridge.close();
+  });
 });

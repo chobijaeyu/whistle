@@ -392,9 +392,31 @@ export class HerdrClient implements AgentRuntime {
   }
 
   async readAgent(target: string, lines = 160): Promise<string> {
-    const resolved = this.getAgent(target)?.pane_id ?? target;
+    const trimmed = target.trim();
+    const exactCached = trimmed ? this.agents.get(trimmed) : undefined;
+    let paneId: string;
+    if (exactCached && isAgentTerminal(exactCached)) {
+      paneId = exactCached.pane_id;
+    } else {
+      let resolved = resolveAgentTarget(this.agents.values(), trimmed);
+      if (resolved.kind !== "match") {
+        try {
+          await this.listAgents();
+        } catch {
+          // ignore refresh failure; check cache below
+        }
+        resolved = resolveAgentTarget(this.agents.values(), trimmed);
+      }
+      if (resolved.kind === "not_found") {
+        throw new AgentTargetError("not_found", trimmed);
+      }
+      if (resolved.kind === "ambiguous") {
+        throw new AgentTargetError("ambiguous", trimmed, resolved.candidates);
+      }
+      paneId = resolved.agent.pane_id;
+    }
     const res = await this.request<{ type: string; read?: { text?: string } }>("agent.read", {
-      target: resolved,
+      target: paneId,
       source: "recent_unwrapped",
       format: "text",
       strip_ansi: true,

@@ -703,7 +703,7 @@ export class LiveBridge {
       this.emit({ type: "tool_call", name, args, status: "done", summary, result });
     } catch (err) {
       if (epoch !== this.sessionEpoch || this.closed) return;
-      if (name === "send_to_agent" && err instanceof AgentTargetError) {
+      if ((name === "send_to_agent" || name === "read_agent_detail") && err instanceof AgentTargetError) {
         result =
           err.reason === "ambiguous"
             ? { ok: false, reason: "ambiguous", candidates: err.candidates }
