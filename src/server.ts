@@ -131,8 +131,10 @@ export type BridgeFactory = (
 
 export interface TurnSendAttempt {
   target?: string;
+  paneId?: string;
   ok: boolean;
   reason?: string;
+  timestamp?: number;
 }
 
 const NEGATED_ACTION_RE =
@@ -171,8 +173,8 @@ export interface ClientSocketData {
   pendingUserTranscript: string;
   pendingAssistantTranscript: string;
   turnAssistantTranscript: string;
-  turnSendToAgentSucceeded: boolean;
   turnSendToAgentAttempts: TurnSendAttempt[];
+  turnSendOutcomes: Map<string, TurnSendAttempt>;
 }
 
 export interface VoiceClient {
@@ -203,8 +205,8 @@ export function createClientSocketData(pace: SpeechPace, lastActiveSeq = 0): Cli
     pendingUserTranscript: "",
     pendingAssistantTranscript: "",
     turnAssistantTranscript: "",
-    turnSendToAgentSucceeded: false,
     turnSendToAgentAttempts: [],
+    turnSendOutcomes: new Map(),
   };
 }
 
@@ -421,24 +423,31 @@ export class VoiceCoordinator {
 
   private resetTurnActionTracking(ws: VoiceClient): void {
     ws.data.turnAssistantTranscript = "";
-    ws.data.turnSendToAgentSucceeded = false;
     ws.data.turnSendToAgentAttempts = [];
+    ws.data.turnSendOutcomes.clear();
   }
 
   private checkTurnActionConsistency(ws: VoiceClient): void {
     const assistantText = ws.data.turnAssistantTranscript.trim();
-    const succeeded = ws.data.turnSendToAgentSucceeded;
     const attempts = [...ws.data.turnSendToAgentAttempts];
+    const outcomes = [...ws.data.turnSendOutcomes.values()];
     this.resetTurnActionTracking(ws);
 
-    if (!assistantText || succeeded) return;
+    if (!assistantText) return;
     const matchedPhrase = detectActionCompletionClaim(assistantText);
     if (!matchedPhrase) return;
 
-    const lastFailed = [...attempts].reverse().find((a) => !a.ok);
-    const message = lastFailed
-      ? `模型回复似乎表示已发送，但本轮 send_to_agent 调用失败（${lastFailed.reason ?? "未知原因"}），指令并未送达。`
-      : `模型回复似乎表示已发送，但本轮没有成功的 send_to_agent 调用，指令可能并未送达。`;
+    const failedOutcomes = outcomes.filter((a) => !a.ok);
+    const succeededOutcomes = outcomes.filter((a) => a.ok);
+    if (failedOutcomes.length === 0 && succeededOutcomes.length > 0) return;
+
+    const failedSummary = failedOutcomes
+      .map((f) => `${f.target ?? f.paneId ?? "未知目标"}（${f.reason ?? "未知原因"}）`)
+      .join("、");
+    const message =
+      failedOutcomes.length > 0
+        ? `模型回复似乎表示已发送，但本轮有 send_to_agent 调用失败：${failedSummary}，相关指令并未送达。`
+        : `模型回复似乎表示已发送，但本轮没有成功的 send_to_agent 调用，指令可能并未送达。`;
 
     this.history?.append({
       type: "warning",
@@ -792,15 +801,24 @@ export class VoiceCoordinator {
         ws.data.activeToolCount = Math.max(0, ws.data.activeToolCount - 1);
         if (event.name === "send_to_agent") {
           const ok = event.status === "done" && event.result?.["ok"] === true;
-          if (ok) ws.data.turnSendToAgentSucceeded = true;
-          const target = typeof event.args["target"] === "string" ? event.args["target"] : undefined;
+          const target = typeof event.args["target"] === "string" ? event.args["target"].trim() : undefined;
+          const paneId = typeof event.result?.["pane_id"] === "string" ? event.result["pane_id"] : undefined;
           const reason =
             typeof event.result?.["reason"] === "string"
               ? event.result["reason"]
               : event.status === "error"
                 ? event.summary
                 : undefined;
-          ws.data.turnSendToAgentAttempts.push({ target, ok, ...(reason ? { reason } : {}) });
+          const attempt: TurnSendAttempt = {
+            ...(target ? { target } : {}),
+            ...(paneId ? { paneId } : {}),
+            ok,
+            ...(reason ? { reason } : {}),
+            timestamp: this.now(),
+          };
+          ws.data.turnSendToAgentAttempts.push(attempt);
+          const key = (target || paneId || "__unknown__").toLowerCase();
+          ws.data.turnSendOutcomes.set(key, attempt);
         }
         this.history?.append({
           type: "tool_call",

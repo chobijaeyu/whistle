@@ -832,4 +832,86 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
 
     hub.removeClient(tab);
   });
+
+  test("H3: warns with failed targets and reasons even when another send_to_agent succeeded in the same turn", async () => {
+    const entries: HistoryEventPayload[] = [];
+    const history: HistoryWriter = { append: (entry) => entries.push(entry) };
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({
+      cooldownSec: 0,
+      pendingBriefs: new PendingBriefQueue(20),
+      createBridge: factory,
+      history,
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    await hub.openLiveForClient(tab);
+
+    // Same turn: t1 succeeds, t2 fails (not_found), t3 fails (exit code 1), model claims all sent.
+    created[0]!.emit({ type: "transcript", role: "user", text: "给 t1 t2 t3 都发一下" });
+    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t1", message: "hi" }, status: "running" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t1", message: "hi" },
+      status: "done",
+      summary: "sent to t1",
+      result: { ok: true, pane_id: "t1", label: "api Claude", sent: "hi" },
+    });
+    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t2", message: "hi" }, status: "running" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t2", message: "hi" },
+      status: "error",
+      summary: "target not found: t2",
+      result: { ok: false, reason: "not_found" },
+    });
+    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t3", message: "hi" }, status: "running" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t3", message: "hi" },
+      status: "error",
+      summary: "hc send exited with code 1",
+      result: { ok: false, target: "t3", reason: "hc send exited with code 1" },
+    });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "好的，都已经发过去了。" });
+    created[0]!.emit({ type: "turn_complete" });
+
+    const warnings = entries.filter((e) => e.type === "warning");
+    expect(warnings.length).toBe(1);
+    const msg = warnings[0] && warnings[0].type === "warning" ? warnings[0].message : "";
+    expect(msg).toContain("t2");
+    expect(msg).toContain("not_found");
+    expect(msg).toContain("t3");
+    expect(msg).toContain("hc send exited with code 1");
+
+    // Retrying the same failed target t2 and succeeding later in the same turn resolves it -> no warning.
+    created[0]!.emit({ type: "transcript", role: "user", text: "重试 t2" });
+    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t2", message: "hi" }, status: "running" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t2", message: "hi" },
+      status: "error",
+      summary: "temporary error",
+      result: { ok: false, reason: "temporary error" },
+    });
+    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t2", message: "hi" }, status: "running" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t2", message: "hi" },
+      status: "done",
+      summary: "sent to t2",
+      result: { ok: true, pane_id: "t2", label: "web Claude", sent: "hi" },
+    });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "好的，已经发过去了。" });
+    created[0]!.emit({ type: "turn_complete" });
+
+    expect(entries.filter((e) => e.type === "warning").length).toBe(1);
+    hub.removeClient(tab);
+  });
 });
