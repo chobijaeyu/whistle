@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { MediaModality, type GoogleGenAI, type LiveServerMessage, type Session } from "@google/genai";
 import { loadConfig } from "./config.ts";
-import { mapHcTerminal, type HcTerminalRow } from "./herdr-core.ts";
+import { HerdrCoreClient, mapHcTerminal, type HcTerminalRow } from "./herdr-core.ts";
 import type { AgentRuntime, HerdrAgent } from "./herdr.ts";
 import {
   LIVE_RATES_PER_M,
@@ -511,6 +511,76 @@ describe("LiveBridge session ownership and lifecycle", () => {
     ]);
     const doneEvent = events.find((e) => e.type === "tool_call" && e.name === "list_agents" && e.status === "done");
     expect(doneEvent && doneEvent.type === "tool_call" ? doneEvent.summary : null).toBe("3 agent(s)");
+    bridge.close();
+  });
+
+  test("send_to_agent returns ambiguous with candidates or not_found without sending, and sends only on unique match", async () => {
+    const hcLsRaw = readFileSync(join(import.meta.dir, "fixtures", "hc-ls.json"), "utf8");
+    const sendCalls: string[][] = [];
+    const client = new HerdrCoreClient("hc", {
+      runHc: async (args) => {
+        if (args[0] === "ls") return hcLsRaw;
+        if (args[0] === "get") {
+          return JSON.stringify({
+            address: args[1],
+            state: "live",
+            turn: 822,
+            status: { app: "claude-code", state: "working", msg: "Running task" },
+            records: {},
+          });
+        }
+        if (args[0] === "send") {
+          sendCalls.push(args);
+          return "";
+        }
+        throw new Error(`unexpected args: ${args.join(" ")}`);
+      },
+    });
+    await client.listAgents();
+
+    const { ai, handles } = createMockGenAI();
+    const events: LiveOutboundEvent[] = [];
+    const bridge = new LiveBridge(ai, makeTestConfig(), client, (e) => events.push(e));
+    await bridge.connect();
+
+    handles[0]!.callbacks.onmessage?.({
+      toolCall: {
+        functionCalls: [
+          { id: "c-amb", name: "send_to_agent", args: { target: "daily-work Claude", message: "run test" } },
+          { id: "c-shell", name: "send_to_agent", args: { target: "kasumi", message: "ls" } },
+          { id: "c-none", name: "send_to_agent", args: { target: "no-such-agent", message: "hi" } },
+          { id: "c-ok", name: "send_to_agent", args: { target: "personal-context-server", message: "check status" } },
+        ],
+      },
+    } as unknown as LiveServerMessage);
+    await Bun.sleep(20);
+
+    const responses = handles[0]!.sentToolResponses.flatMap(
+      (r) => (r as { functionResponses: Array<{ id: string; response: Record<string, unknown> }> }).functionResponses,
+    );
+    expect(responses.find((r) => r.id === "c-amb")?.response).toEqual({
+      ok: false,
+      reason: "ambiguous",
+      candidates: [
+        { pane_id: "t4n", label: "daily-work Claude", status: "working", cwd: "/Users/yu/bravestudio/daily-work" },
+        { pane_id: "t4w", label: "daily-work Claude", status: "done", cwd: "/Users/yu/bravestudio/daily-work" },
+      ],
+    });
+    expect(responses.find((r) => r.id === "c-shell")?.response).toEqual({
+      ok: false,
+      reason: "not_found",
+    });
+    expect(responses.find((r) => r.id === "c-none")?.response).toEqual({
+      ok: false,
+      reason: "not_found",
+    });
+    expect(responses.find((r) => r.id === "c-ok")?.response).toEqual({
+      ok: true,
+      pane_id: "t4v",
+      label: "personal-context-server Claude",
+      sent: "check status",
+    });
+    expect(sendCalls).toEqual([["send", "t4v", "check status"]]);
     bridge.close();
   });
 });

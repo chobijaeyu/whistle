@@ -7,6 +7,7 @@ import {
   formatAgentKind,
   isAgentTerminal,
   matchAgent,
+  resolveAgentTarget,
   type HerdrAgent,
 } from "./herdr.ts";
 
@@ -178,5 +179,44 @@ describe("agentLabel and naming without terminal title", () => {
       makeAgent({ pane_id: "a2", agent: "codex", display_agent: "codex" }),
     ];
     expect(filterAgentTerminals(mixed).map((a) => a.pane_id)).toEqual(["a1", "a2"]);
+  });
+
+  test("resolveAgentTarget requires unique AI agent match and ignores plain shells", () => {
+    const agents = [
+      makeAgent({ pane_id: "t2q", terminal_id: "t2q", agent: "zsh", display_agent: "zsh", cwd: "/Users/yu/dev/kasumi" }),
+      makeAgent({ pane_id: "t4n", terminal_id: "t4n", agent: "claude-code", display_agent: "claude-code", cwd: "/Users/yu/bravestudio/daily-work", agent_status: "working" }),
+      makeAgent({ pane_id: "t4v", terminal_id: "t4v", agent: "claude-code", display_agent: "claude-code", cwd: "/Users/yu/dev/personal-context-server", agent_status: "done" }),
+      makeAgent({ pane_id: "t4w", terminal_id: "t4w", agent: "claude-code", display_agent: "claude-code", cwd: "/Users/yu/bravestudio/daily-work", agent_status: "done" }),
+    ];
+
+    // Unique pane_id or unique label matches cleanly
+    expect(resolveAgentTarget(agents, "t4n")).toMatchObject({ kind: "match", agent: { pane_id: "t4n" } });
+    expect(resolveAgentTarget(agents, "personal-context-server Claude")).toMatchObject({
+      kind: "match",
+      agent: { pane_id: "t4v" },
+    });
+    expect(resolveAgentTarget(agents, "personal-context-server")).toMatchObject({
+      kind: "match",
+      agent: { pane_id: "t4v" },
+    });
+
+    // Ambiguous same-dir agents or shared kind return ambiguous with candidates
+    const ambDir = resolveAgentTarget(agents, "daily-work Claude");
+    expect(ambDir).toEqual({
+      kind: "ambiguous",
+      candidates: [
+        { pane_id: "t4n", label: "daily-work Claude", status: "working", cwd: "/Users/yu/bravestudio/daily-work" },
+        { pane_id: "t4w", label: "daily-work Claude", status: "done", cwd: "/Users/yu/bravestudio/daily-work" },
+      ],
+    });
+    expect(resolveAgentTarget(agents, "daily-work").kind).toBe("ambiguous");
+    expect(resolveAgentTarget(agents, "Claude").kind).toBe("ambiguous");
+    expect(resolveAgentTarget(agents, "t4").kind).toBe("ambiguous");
+
+    // Plain shell terminals and unknown targets return not_found
+    expect(resolveAgentTarget(agents, "kasumi")).toEqual({ kind: "not_found" });
+    expect(resolveAgentTarget(agents, "t2q")).toEqual({ kind: "not_found" });
+    expect(resolveAgentTarget(agents, "unknown")).toEqual({ kind: "not_found" });
+    expect(resolveAgentTarget(agents, "   ")).toEqual({ kind: "not_found" });
   });
 });

@@ -792,6 +792,44 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
     created[0]!.emit({ type: "turn_complete" });
     expect(entries.filter((e) => e.type === "warning").length).toBe(2);
 
+    // Turn 4: ambiguous/not_found send_to_agent tool_call results are recorded in history with unchanged format,
+    // and asking the user which candidate to pick does NOT trigger an unverified_send_claim warning.
+    const candidates = [
+      { pane_id: "t4n", label: "daily-work Claude", status: "working", cwd: "/Users/yu/bravestudio/daily-work" },
+      { pane_id: "t4w", label: "daily-work Claude", status: "done", cwd: "/Users/yu/bravestudio/daily-work" },
+    ];
+    created[0]!.emit({ type: "transcript", role: "user", text: "发给 daily-work Claude" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "daily-work Claude", message: "run test" },
+      status: "running",
+    });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "daily-work Claude", message: "run test" },
+      status: "error",
+      summary: "ambiguous target: daily-work Claude (daily-work Claude [t4n], daily-work Claude [t4w])",
+      result: { ok: false, reason: "ambiguous", candidates },
+    });
+    created[0]!.emit({
+      type: "transcript",
+      role: "assistant",
+      text: "daily-work Claude 有两个，一个是运行中的 t4n，一个是已完成的 t4w，你要发给哪一个？",
+    });
+    created[0]!.emit({ type: "turn_complete" });
+
+    expect(entries.filter((e) => e.type === "warning").length).toBe(2);
+    expect(entries).toContainEqual({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "daily-work Claude", message: "run test" },
+      status: "error",
+      summary: "ambiguous target: daily-work Claude (daily-work Claude [t4n], daily-work Claude [t4w])",
+      result: { ok: false, reason: "ambiguous", candidates },
+    });
+
     hub.removeClient(tab);
   });
 });

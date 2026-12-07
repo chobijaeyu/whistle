@@ -49,6 +49,78 @@ export interface AgentRuntime {
   stop(): void;
 }
 
+export interface AgentCandidate {
+  pane_id: string;
+  label: string;
+  status: AgentStatus;
+  cwd: string | null;
+}
+
+export type ResolveAgentResult =
+  | { kind: "match"; agent: HerdrAgent }
+  | { kind: "not_found" }
+  | { kind: "ambiguous"; candidates: AgentCandidate[] };
+
+export class AgentTargetError extends Error {
+  readonly reason: "not_found" | "ambiguous";
+  readonly target: string;
+  readonly candidates: AgentCandidate[];
+
+  constructor(reason: "not_found" | "ambiguous", target: string, candidates: AgentCandidate[] = []) {
+    const msg =
+      reason === "ambiguous"
+        ? `ambiguous target: ${target} (${candidates.map((c) => `${c.label} [${c.pane_id}]`).join(", ")})`
+        : `target not found: ${target}`;
+    super(msg);
+    this.name = "AgentTargetError";
+    this.reason = reason;
+    this.target = target;
+    this.candidates = candidates;
+  }
+}
+
+function toAgentCandidate(agent: HerdrAgent): AgentCandidate {
+  return {
+    pane_id: agent.pane_id,
+    label: agentLabel(agent),
+    status: agent.agent_status,
+    cwd: agent.cwd,
+  };
+}
+
+/**
+ * Resolves a target string strictly against AI coding agents (excluding plain shells).
+ * Returns a match ONLY when uniquely identified; otherwise returns not_found or ambiguous with candidates.
+ */
+export function resolveAgentTarget(agents: Iterable<HerdrAgent>, rawTarget: string): ResolveAgentResult {
+  const target = rawTarget.trim();
+  if (!target) return { kind: "not_found" };
+  const pool = filterAgentTerminals([...agents]);
+  if (pool.length === 0) return { kind: "not_found" };
+
+  const exactId = pool.filter((a) => a.pane_id === target || a.terminal_id === target);
+  if (exactId.length === 1) return { kind: "match", agent: exactId[0]! };
+  if (exactId.length > 1) return { kind: "ambiguous", candidates: exactId.map(toAgentCandidate) };
+
+  const needle = target.toLowerCase();
+
+  const exactLabel = pool.filter((a) => agentLabel(a).toLowerCase() === needle);
+  if (exactLabel.length === 1) return { kind: "match", agent: exactLabel[0]! };
+  if (exactLabel.length > 1) return { kind: "ambiguous", candidates: exactLabel.map(toAgentCandidate) };
+
+  const fuzzy = pool.filter(
+    (a) =>
+      a.pane_id.toLowerCase().startsWith(needle) ||
+      agentLabel(a).toLowerCase().includes(needle) ||
+      (a.display_agent && a.display_agent.toLowerCase().includes(needle)) ||
+      (a.agent && a.agent.toLowerCase().includes(needle)),
+  );
+  if (fuzzy.length === 1) return { kind: "match", agent: fuzzy[0]! };
+  if (fuzzy.length > 1) return { kind: "ambiguous", candidates: fuzzy.map(toAgentCandidate) };
+
+  return { kind: "not_found" };
+}
+
 export function matchAgent(agents: Map<string, HerdrAgent>, paneOrTarget: string): HerdrAgent | undefined {
   const direct = agents.get(paneOrTarget);
   if (direct) return direct;
@@ -332,16 +404,31 @@ export class HerdrClient implements AgentRuntime {
   }
 
   async promptAgent(target: string, text: string): Promise<HerdrAgent | null> {
-    const resolved = this.getAgent(target)?.pane_id ?? target;
+    let resolved = resolveAgentTarget(this.agents.values(), target);
+    if (resolved.kind !== "match") {
+      try {
+        await this.listAgents();
+      } catch {
+        // ignore refresh failure; check cache below
+      }
+      resolved = resolveAgentTarget(this.agents.values(), target);
+    }
+    if (resolved.kind === "not_found") {
+      throw new AgentTargetError("not_found", target);
+    }
+    if (resolved.kind === "ambiguous") {
+      throw new AgentTargetError("ambiguous", target, resolved.candidates);
+    }
+    const paneId = resolved.agent.pane_id;
     const res = await this.request<{ type: string; agent?: HerdrAgent }>("agent.prompt", {
-      target: resolved,
+      target: paneId,
       text,
     });
     if (res.agent) {
       this.agents.set(res.agent.pane_id, res.agent);
       return res.agent;
     }
-    return this.agents.get(resolved) ?? null;
+    return this.agents.get(paneId) ?? resolved.agent;
   }
 
   start(listeners: HerdrListeners): void {

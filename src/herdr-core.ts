@@ -3,9 +3,11 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import {
   AgentStateTracker,
+  AgentTargetError,
   HerdrClient,
   agentLabel,
   matchAgent,
+  resolveAgentTarget,
   type AgentRuntime,
   type AgentStatus,
   type BackgroundPendingInfo,
@@ -485,26 +487,29 @@ export class HerdrCoreClient implements AgentRuntime {
   }
 
   async promptAgent(target: string, text: string): Promise<HerdrAgent | null> {
-    let matched = this.getAgent(target);
-    if (!matched) {
+    let resolved = resolveAgentTarget(this.agents.values(), target);
+    if (resolved.kind !== "match") {
       try {
         await this.listAgents();
       } catch {
         // ignore refresh failure; check cache below
       }
-      matched = this.getAgent(target);
+      resolved = resolveAgentTarget(this.agents.values(), target);
     }
-    if (!matched) {
-      throw new Error(`target not found: ${target}`);
+    if (resolved.kind === "not_found") {
+      throw new AgentTargetError("not_found", target);
     }
-    const resolved = matched.pane_id;
-    await this.runHc(["send", resolved, text]);
+    if (resolved.kind === "ambiguous") {
+      throw new AgentTargetError("ambiguous", target, resolved.candidates);
+    }
+    const paneId = resolved.agent.pane_id;
+    await this.runHc(["send", paneId, text]);
     try {
       await this.listAgents();
     } catch {
       // return cached snapshot if immediate refresh fails
     }
-    return this.agents.get(resolved) ?? matched;
+    return this.agents.get(paneId) ?? resolved.agent;
   }
 
   start(listeners: HerdrListeners): void {

@@ -11,7 +11,7 @@ import {
   parseHcEventLine,
   type HcTerminalRow,
 } from "./herdr-core.ts";
-import { AgentStateTracker, agentLabel, matchAgent } from "./herdr.ts";
+import { AgentStateTracker, AgentTargetError, agentLabel, matchAgent } from "./herdr.ts";
 
 function loadFixture(name: string): HcTerminalRow {
   const path = join(import.meta.dir, "fixtures", name);
@@ -375,5 +375,62 @@ describe("background-only turn completion detection (hc 0.1.23 + Claude Code)", 
 
     await expect(client.promptAgent("t1", "run test")).rejects.toThrow("hc send exited with code 1: pane not writable");
     expect(calls.some((c) => c[0] === "send" && c[1] === "t1")).toBe(true);
+  });
+
+  test("promptAgent with real hc-ls.json rejects ambiguous same-dir agents and zsh shells without calling hc send", async () => {
+    const hcLsRaw = readFileSync(join(import.meta.dir, "fixtures", "hc-ls.json"), "utf8");
+    const sendCalls: string[][] = [];
+    const client = new HerdrCoreClient("hc", {
+      runHc: async (args) => {
+        if (args[0] === "ls") return hcLsRaw;
+        if (args[0] === "get") {
+          return JSON.stringify({
+            address: args[1],
+            state: "live",
+            turn: 822,
+            status: { app: "claude-code", state: "working", msg: "Running task" },
+            records: {},
+          });
+        }
+        if (args[0] === "send") {
+          sendCalls.push(args);
+          return "";
+        }
+        throw new Error(`unexpected args: ${args.join(" ")}`);
+      },
+    });
+
+    // Two daily-work claude-code panes -> ambiguous, never calls hc send
+    let ambErr: unknown;
+    try {
+      await client.promptAgent("daily-work Claude", "check logs");
+    } catch (e) {
+      ambErr = e;
+    }
+    expect(ambErr).toBeInstanceOf(AgentTargetError);
+    expect((ambErr as AgentTargetError).reason).toBe("ambiguous");
+    expect((ambErr as AgentTargetError).candidates.map((c) => c.pane_id)).toEqual(["t4n", "t4w"]);
+    expect(sendCalls.length).toBe(0);
+
+    // Plain zsh terminal by cwd or pane_id -> not_found, never calls hc send
+    let shellErr: unknown;
+    try {
+      await client.promptAgent("kasumi", "ls");
+    } catch (e) {
+      shellErr = e;
+    }
+    expect(shellErr).toBeInstanceOf(AgentTargetError);
+    expect((shellErr as AgentTargetError).reason).toBe("not_found");
+    expect(sendCalls.length).toBe(0);
+
+    // Unique agent by directory or exact pane_id -> sends to resolved pane_id
+    const sentUnique = await client.promptAgent("personal-context-server", "run tests");
+    expect(sentUnique?.pane_id).toBe("t4v");
+    const sentExact = await client.promptAgent("t4w", "status?");
+    expect(sentExact?.pane_id).toBe("t4w");
+    expect(sendCalls).toEqual([
+      ["send", "t4v", "run tests"],
+      ["send", "t4w", "status?"],
+    ]);
   });
 });

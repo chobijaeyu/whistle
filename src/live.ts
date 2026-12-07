@@ -10,7 +10,13 @@ import {
   type UsageMetadata,
 } from "@google/genai";
 import type { SpeechPace, WhistleConfig } from "./config.ts";
-import { agentLabel, filterAgentTerminals, type AgentRuntime, type HerdrAgent } from "./herdr.ts";
+import {
+  AgentTargetError,
+  agentLabel,
+  filterAgentTerminals,
+  type AgentRuntime,
+  type HerdrAgent,
+} from "./herdr.ts";
 import { cleanTranscript, type AgentBrief } from "./summarizer.ts";
 
 /** Official Gemini Live API session resumption handle lifetime (2 hours). */
@@ -178,7 +184,7 @@ const TOOLS: FunctionDeclaration[] = [
   {
     name: "send_to_agent",
     description:
-      "Send a clear, actionable text instruction to a specific herdr coding agent pane (which also appears live in Ovis). Returns { ok: true } when delivered or { ok: false, reason } on failure. Always confirm destructive commands before sending.",
+      "Send a clear, actionable text instruction to a specific herdr coding agent pane (which also appears live in Ovis). Returns { ok: true } when delivered, { ok: false, reason: 'ambiguous', candidates } when multiple agents match, { ok: false, reason: 'not_found' } when none match, or { ok: false, reason } on failure. Always confirm destructive commands before sending.",
     behavior: Behavior.NON_BLOCKING,
     parameters: {
       type: Type.OBJECT,
@@ -696,12 +702,20 @@ export class LiveBridge {
       this.emit({ type: "tool_call", name, args, status: "done", summary, result });
     } catch (err) {
       if (epoch !== this.sessionEpoch || this.closed) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      result =
-        name === "send_to_agent"
-          ? { ok: false, target: String(args["target"] ?? "").trim(), reason: msg, error: msg }
-          : { ok: false, reason: msg, error: msg };
-      this.emit({ type: "tool_call", name, args, status: "error", summary: msg, result });
+      if (name === "send_to_agent" && err instanceof AgentTargetError) {
+        result =
+          err.reason === "ambiguous"
+            ? { ok: false, reason: "ambiguous", candidates: err.candidates }
+            : { ok: false, reason: "not_found" };
+        this.emit({ type: "tool_call", name, args, status: "error", summary: err.message, result });
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        result =
+          name === "send_to_agent"
+            ? { ok: false, target: String(args["target"] ?? "").trim(), reason: msg, error: msg }
+            : { ok: false, reason: msg, error: msg };
+        this.emit({ type: "tool_call", name, args, status: "error", summary: msg, result });
+      }
     }
 
     if (epoch === this.sessionEpoch && this.session && !this.closed) {
