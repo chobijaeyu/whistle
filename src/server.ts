@@ -152,6 +152,8 @@ export type BridgeFactory = (
 export interface TurnSendAttempt {
   target?: string;
   paneId?: string;
+  label?: string;
+  message?: string;
   ok: boolean;
   reason?: string;
   timestamp?: number;
@@ -211,7 +213,7 @@ export interface ClientSocketData {
   turnAssistantTranscript: string;
   turnSendToAgentAttempts: TurnSendAttempt[];
   turnSendOutcomes: Map<string, TurnSendAttempt>;
-  recentSuccessfulSends: TurnSendAttempt[];
+  pendingUnconfirmedSends: TurnSendAttempt[];
 }
 
 export interface VoiceClient {
@@ -244,7 +246,7 @@ export function createClientSocketData(pace: SpeechPace, lastActiveSeq = 0): Cli
     turnAssistantTranscript: "",
     turnSendToAgentAttempts: [],
     turnSendOutcomes: new Map(),
-    recentSuccessfulSends: [],
+    pendingUnconfirmedSends: [],
   };
 }
 
@@ -466,9 +468,9 @@ export class VoiceCoordinator {
     ws.data.turnSendOutcomes.clear();
   }
 
-  private pruneRecentSuccessfulSends(ws: VoiceClient): void {
+  private prunePendingUnconfirmedSends(ws: VoiceClient): void {
     const cutoff = this.now() - RECENT_SEND_SUCCESS_WINDOW_MS;
-    ws.data.recentSuccessfulSends = ws.data.recentSuccessfulSends.filter((a) => (a.timestamp ?? 0) >= cutoff);
+    ws.data.pendingUnconfirmedSends = ws.data.pendingUnconfirmedSends.filter((a) => (a.timestamp ?? 0) >= cutoff);
   }
 
   private checkTurnActionConsistency(ws: VoiceClient): void {
@@ -476,16 +478,28 @@ export class VoiceCoordinator {
     const attempts = [...ws.data.turnSendToAgentAttempts];
     const outcomes = [...ws.data.turnSendOutcomes.values()];
     this.resetTurnActionTracking(ws);
-    this.pruneRecentSuccessfulSends(ws);
-
-    if (!assistantText) return;
-    const claim = detectActionClaim(assistantText);
-    if (!claim) return;
+    this.prunePendingUnconfirmedSends(ws);
 
     const failedOutcomes = outcomes.filter((a) => !a.ok);
     const succeededOutcomes = outcomes.filter((a) => a.ok);
-    const hasRecentSuccess = ws.data.recentSuccessfulSends.length > 0;
-    if (failedOutcomes.length === 0 && (succeededOutcomes.length > 0 || hasRecentSuccess)) return;
+    const claim = assistantText ? detectActionClaim(assistantText) : null;
+
+    if (!claim) {
+      if (failedOutcomes.length === 0 && succeededOutcomes.length > 0) {
+        ws.data.pendingUnconfirmedSends.push(...succeededOutcomes);
+      }
+      return;
+    }
+
+    if (failedOutcomes.length === 0) {
+      if (succeededOutcomes.length > 0) {
+        return;
+      }
+      if (claim.kind === "completed" && ws.data.pendingUnconfirmedSends.length > 0) {
+        ws.data.pendingUnconfirmedSends = [];
+        return;
+      }
+    }
 
     const failedSummary = failedOutcomes
       .map((f) => `${f.target ?? f.paneId ?? "未知目标"}（${f.reason ?? "未知原因"}）`)
@@ -520,7 +534,7 @@ export class VoiceCoordinator {
   removeClient(ws: VoiceClient): void {
     this.flushTranscripts(ws);
     this.resetTurnActionTracking(ws);
-    ws.data.recentSuccessfulSends = [];
+    ws.data.pendingUnconfirmedSends = [];
     this.clearTimers(ws);
     ws.data.liveGen += 1;
     ws.data.connecting = false;
@@ -603,7 +617,7 @@ export class VoiceCoordinator {
   enterStandby(ws: VoiceClient, reason?: string): void {
     this.flushTranscripts(ws);
     this.resetTurnActionTracking(ws);
-    ws.data.recentSuccessfulSends = [];
+    ws.data.pendingUnconfirmedSends = [];
     this.clearTimers(ws);
     ws.data.activeToolCount = 0;
     ws.data.connecting = false;
@@ -856,6 +870,13 @@ export class VoiceCoordinator {
           const ok = event.status === "done" && event.result?.["ok"] === true;
           const target = typeof event.args["target"] === "string" ? event.args["target"].trim() : undefined;
           const paneId = typeof event.result?.["pane_id"] === "string" ? event.result["pane_id"] : undefined;
+          const label = typeof event.result?.["label"] === "string" ? event.result["label"] : undefined;
+          const message =
+            typeof event.args["message"] === "string"
+              ? event.args["message"].trim()
+              : typeof event.result?.["sent"] === "string"
+                ? event.result["sent"].trim()
+                : undefined;
           const reason =
             typeof event.result?.["reason"] === "string"
               ? event.result["reason"]
@@ -865,6 +886,8 @@ export class VoiceCoordinator {
           const attempt: TurnSendAttempt = {
             ...(target ? { target } : {}),
             ...(paneId ? { paneId } : {}),
+            ...(label ? { label } : {}),
+            ...(message ? { message } : {}),
             ok,
             ...(reason ? { reason } : {}),
             timestamp: this.now(),
@@ -872,10 +895,6 @@ export class VoiceCoordinator {
           ws.data.turnSendToAgentAttempts.push(attempt);
           const key = (target || paneId || "__unknown__").toLowerCase();
           ws.data.turnSendOutcomes.set(key, attempt);
-          if (ok) {
-            this.pruneRecentSuccessfulSends(ws);
-            ws.data.recentSuccessfulSends.push(attempt);
-          }
         }
         this.history?.append({
           type: "tool_call",
@@ -916,6 +935,7 @@ export class VoiceCoordinator {
     } else if (event.type === "interrupted") {
       this.flushTranscripts(ws);
       this.resetTurnActionTracking(ws);
+      ws.data.pendingUnconfirmedSends = [];
       this.cancelIdleTimers(ws);
     } else if (event.type === "transcript") {
       if (event.role === "user") {
@@ -923,6 +943,7 @@ export class VoiceCoordinator {
         if (ws.data.turnAssistantTranscript || ws.data.turnSendToAgentAttempts.length > 0) {
           this.resetTurnActionTracking(ws);
         }
+        ws.data.pendingUnconfirmedSends = [];
         ws.data.pendingUserTranscript += event.text;
         this.cancelIdleTimers(ws);
       } else {
@@ -933,7 +954,7 @@ export class VoiceCoordinator {
     } else if (event.type === "live_closed") {
       this.flushTranscripts(ws);
       this.resetTurnActionTracking(ws);
-      ws.data.recentSuccessfulSends = [];
+      ws.data.pendingUnconfirmedSends = [];
       this.clearTimers(ws);
       ws.data.bridge = null;
       ws.data.connecting = false;
@@ -1109,6 +1130,7 @@ export class VoiceCoordinator {
     if (trimmed) {
       this.flushTranscripts(ws);
       this.resetTurnActionTracking(ws);
+      ws.data.pendingUnconfirmedSends = [];
       this.history?.append({ type: "user_transcript", text: trimmed, source: "text" });
     }
     ws.data.bridge?.sendText(text);

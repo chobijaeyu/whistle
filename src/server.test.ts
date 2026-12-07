@@ -1046,7 +1046,7 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
     hub.removeClient(tab);
   });
 
-  test("B2: recognizes recent successful send_to_agent within 30s across split turns without masking new failures", async () => {
+  test("B2: cross-turn confirmation only offsets a specific unconfirmed send with no intervening user request", async () => {
     let clock = 1_000_000;
     const entries: HistoryEventPayload[] = [];
     const history: HistoryWriter = { append: (entry) => entries.push(entry) };
@@ -1063,26 +1063,64 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
     hub.addClient(tab);
     await hub.openLiveForClient(tab);
 
-    // 11:12:30 — Turn 1: send_to_agent succeeds, turn completes before the confirmation sentence.
-    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t4v", message: "去修改" }, status: "running" });
+    // 1. Real log (20:12:30.394 -> 20:12:40.851, 10.457s): send succeeds in Turn 1, confirmation lands in Turn 2.
+    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t4n", message: "请修复 6 个问题" }, status: "running" });
     created[0]!.emit({
       type: "tool_call",
       name: "send_to_agent",
-      args: { target: "t4v", message: "去修改" },
+      args: { target: "t4n", message: "请修复 6 个问题" },
       status: "done",
-      summary: "sent to personal-context-server Claude",
-      result: { ok: true, pane_id: "t4v", label: "personal-context-server Claude", sent: "去修改" },
+      summary: "sent to daily-work Claude",
+      result: { ok: true, pane_id: "t4n", label: "daily-work Claude", sent: "请修复 6 个问题" },
     });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "那 3 个高危及 3 个中危问题发送修复指令。" });
     created[0]!.emit({ type: "turn_complete" });
 
-    // 11:12:40 (+10s, within 30s window) — Turn 2: model says '指令已发送' -> must NOT false-warn.
-    clock += 10_000;
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "指令已发送。" });
+    clock += 10_457;
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "指令已发送，正在让 agent 修复那 3 个高危和 3 个中危问题。" });
     created[0]!.emit({ type: "turn_complete" });
     expect(entries.filter((e) => e.type === "warning").length).toBe(0);
 
-    // H3 + B2: a new failure in Turn 3 (+5s) MUST still warn even though Turn 1 succeeded 15s ago.
-    clock += 5_000;
+    // 2. Once confirmed, the same old send CANNOT offset another unbacked claim even within 30s.
+    clock += 2_000;
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "已经发过去了。" });
+    created[0]!.emit({ type: "turn_complete" });
+    expect(entries.filter((e) => e.type === "warning").length).toBe(1);
+
+    // 3. A succeeds, then user issues a NEW request for B -> old A success must NOT offset B without tool call.
+    clock += 1_000;
+    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t4n", message: "任务 A" }, status: "running" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t4n", message: "任务 A" },
+      status: "done",
+      summary: "sent to daily-work Claude",
+      result: { ok: true, pane_id: "t4n", label: "daily-work Claude", sent: "任务 A" },
+    });
+    created[0]!.emit({ type: "turn_complete" });
+
+    clock += 3_000;
+    created[0]!.emit({ type: "transcript", role: "user", text: "再给 B 发一个任务" });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "B 已发送。" });
+    created[0]!.emit({ type: "turn_complete" });
+    expect(entries.filter((e) => e.type === "warning").length).toBe(2);
+
+    // 4. A succeeds -> user requests B -> B fails in Turn N -> confirmation split into Turn N+1 -> MUST warn.
+    clock += 1_000;
+    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t4n", message: "任务 A2" }, status: "running" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t4n", message: "任务 A2" },
+      status: "done",
+      summary: "sent to daily-work Claude",
+      result: { ok: true, pane_id: "t4n", label: "daily-work Claude", sent: "任务 A2" },
+    });
+    created[0]!.emit({ type: "turn_complete" });
+
+    clock += 2_000;
+    created[0]!.emit({ type: "transcript", role: "user", text: "给 t4w 发个检查" });
     created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t4w", message: "check" }, status: "running" });
     created[0]!.emit({
       type: "tool_call",
@@ -1092,15 +1130,30 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
       summary: "hc send exited with code 1",
       result: { ok: false, target: "t4w", reason: "hc send exited with code 1" },
     });
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "已经发过去了。" });
     created[0]!.emit({ type: "turn_complete" });
-    expect(entries.filter((e) => e.type === "warning").length).toBe(1);
 
-    // After 30s window expires (+35s since last success) -> claiming sent without a new call DOES warn.
-    clock += 35_000;
-    created[0]!.emit({ type: "transcript", role: "assistant", text: "指令已发送。" });
+    clock += 2_000;
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "已经发给 t4w 了。" });
     created[0]!.emit({ type: "turn_complete" });
-    expect(entries.filter((e) => e.type === "warning").length).toBe(2);
+    expect(entries.filter((e) => e.type === "warning").length).toBe(3);
+
+    // 5. A succeeds (no claim) -> next turn model promises a new action -> promise is NOT offset by prior send.
+    clock += 1_000;
+    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t4n", message: "任务 A3" }, status: "running" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t4n", message: "任务 A3" },
+      status: "done",
+      summary: "sent to daily-work Claude",
+      result: { ok: true, pane_id: "t4n", label: "daily-work Claude", sent: "任务 A3" },
+    });
+    created[0]!.emit({ type: "turn_complete" });
+
+    clock += 2_000;
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "我这就让 t4w 也去改一下。" });
+    created[0]!.emit({ type: "turn_complete" });
+    expect(entries.filter((e) => e.type === "warning").length).toBe(4);
 
     hub.removeClient(tab);
   });
