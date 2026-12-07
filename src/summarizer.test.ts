@@ -73,6 +73,32 @@ describe("background-pending briefing output", () => {
     expect(prompt).toContain("/tmp/x.log 新增行");
   });
 
+  test("buildSummaryPrompt uses dir + agent kind and never passes terminal title", () => {
+    const agentWithStaleTitle: HerdrAgent = {
+      ...agentWithBg,
+      pane_id: "t4n",
+      terminal_id: "t4n",
+      title: "128与AVP CSV任务分派",
+      cwd: "/Users/yu/dev/whistle",
+      background_pending: null,
+    };
+
+    const prompt = buildSummaryPrompt({ language: "zh-CN" }, agentWithStaleTitle, "done", "All tests passed.");
+    expect(prompt).toContain("Agent: whistle Claude");
+    expect(prompt).not.toContain("128与AVP CSV任务分派");
+
+    const wsOnlyAgent: HerdrAgent = {
+      ...agentWithStaleTitle,
+      cwd: null,
+      labels: { "ovis.workspace": "billing-svc" },
+      agent: "codex",
+      display_agent: "codex",
+    };
+    const wsPrompt = buildSummaryPrompt({ language: "zh-CN" }, wsOnlyAgent, "blocked", "Need approval.");
+    expect(wsPrompt).toContain("Agent: billing-svc Codex");
+    expect(wsPrompt).not.toContain("128与AVP CSV任务分派");
+  });
+
   test("summarizeAgentOutput preserves backgroundTasks on empty-transcript brief without calling Gemini", async () => {
     const unusedAi = {} as GoogleGenAI;
     const config = {
@@ -83,6 +109,8 @@ describe("background-pending briefing output", () => {
 
     const brief = await summarizeAgentOutput(unusedAi, config, agentWithBg, "done", "");
     expect(brief.status).toBe("done");
+    expect(brief.label).toBe("Claude [t4x]");
+    expect(brief.label).not.toContain("项目Token用量统计");
     expect(brief.backgroundTasks).toEqual(["/tmp/x.log 新增行"]);
     expect(brief.spoken).toContain("/tmp/x.log 新增行");
     expect(brief.model).toBe("none");

@@ -1,4 +1,5 @@
 import { createConnection, type Socket } from "node:net";
+import { basename } from "node:path";
 
 export type AgentStatus = "idle" | "working" | "blocked" | "done" | "unknown";
 
@@ -18,6 +19,7 @@ export interface HerdrAgent {
   name: string | null;
   title: string | null;
   cwd: string | null;
+  labels?: Record<string, unknown> | null;
   agent_status: AgentStatus;
   completion_seq: number | null;
   focused: boolean;
@@ -55,9 +57,9 @@ export function matchAgent(agents: Map<string, HerdrAgent>, paneOrTarget: string
     (a) =>
       a.terminal_id === paneOrTarget ||
       a.pane_id.startsWith(paneOrTarget) ||
-      (a.name && a.name.toLowerCase().includes(needle)) ||
-      (a.title && a.title.toLowerCase().includes(needle)) ||
-      (a.display_agent && a.display_agent.toLowerCase().includes(needle)),
+      agentLabel(a).toLowerCase().includes(needle) ||
+      (a.display_agent && a.display_agent.toLowerCase().includes(needle)) ||
+      (a.agent && a.agent.toLowerCase().includes(needle)),
   );
 }
 
@@ -129,10 +131,65 @@ export class AgentStateTracker {
   }
 }
 
-export function agentLabel(agent: HerdrAgent): string {
-  const kind = agent.display_agent ?? agent.agent ?? "agent";
-  const label = agent.name ?? agent.title;
-  return label ? `${kind} (${label})` : `${kind} [${agent.pane_id.slice(0, 6)}]`;
+const AGENT_KIND_MAP: Record<string, string> = {
+  claude: "Claude",
+  claudecode: "Claude",
+  codex: "Codex",
+  codexcli: "Codex",
+  gemini: "Gemini",
+  geminicli: "Gemini",
+  opencode: "OpenCode",
+  aider: "Aider",
+  cursor: "Cursor",
+  cursoragent: "Cursor",
+  amp: "Amp",
+  goose: "Goose",
+};
+
+export function formatAgentKind(raw: string | null | undefined): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return "agent";
+  const key = trimmed.toLowerCase().replace(/[\s_-]+/g, "");
+  return AGENT_KIND_MAP[key] ?? trimmed;
+}
+
+function dirNameFromPath(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  const cleaned = trimmed.replace(/\/+$/, "");
+  if (!cleaned) return null;
+  const name = basename(cleaned);
+  return name && name !== "." && name !== "/" ? name : null;
+}
+
+export function extractOvisWorkspace(labels: Record<string, unknown> | null | undefined): string | null {
+  if (!labels || typeof labels !== "object" || Array.isArray(labels)) return null;
+  const direct = labels["ovis.workspace"];
+  if (typeof direct === "string") {
+    const dir = dirNameFromPath(direct);
+    if (dir) return dir;
+  }
+  const ovis = labels["ovis"];
+  if (ovis && typeof ovis === "object" && !Array.isArray(ovis)) {
+    const ws = (ovis as Record<string, unknown>)["workspace"];
+    if (typeof ws === "string") {
+      const dir = dirNameFromPath(ws);
+      if (dir) return dir;
+    }
+  }
+  return null;
+}
+
+export function agentWorkspaceName(agent: Pick<HerdrAgent, "cwd" | "labels">): string | null {
+  return dirNameFromPath(agent.cwd) ?? extractOvisWorkspace(agent.labels);
+}
+
+export function agentLabel(
+  agent: Pick<HerdrAgent, "pane_id" | "agent" | "display_agent" | "cwd" | "labels">,
+): string {
+  const dir = agentWorkspaceName(agent);
+  const kind = formatAgentKind(agent.display_agent ?? agent.agent);
+  return dir ? `${dir} ${kind}` : `${kind} [${agent.pane_id.slice(0, 6)}]`;
 }
 
 /**

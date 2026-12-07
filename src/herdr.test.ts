@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { AgentStateTracker, type HerdrAgent } from "./herdr.ts";
+import { AgentStateTracker, agentLabel, extractOvisWorkspace, formatAgentKind, matchAgent, type HerdrAgent } from "./herdr.ts";
 
 function makeAgent(overrides: Partial<HerdrAgent> = {}): HerdrAgent {
   return {
@@ -66,5 +66,80 @@ describe("AgentStateTracker", () => {
     tracker.prune(["p1"]);
     expect(tracker.getTracked("p1")).toBeDefined();
     expect(tracker.getTracked("p2")).toBeUndefined();
+  });
+});
+
+describe("agentLabel and naming without terminal title", () => {
+  test("formats label from cwd basename + normalized agent kind, ignoring stale title", () => {
+    const agent = makeAgent({
+      pane_id: "t4n",
+      agent: "claude-code",
+      display_agent: "claude-code",
+      name: "old-name",
+      title: "128与AVP CSV任务分派",
+      cwd: "/Users/yu/dev/whistle/",
+    });
+    expect(agentLabel(agent)).toBe("whistle Claude");
+  });
+
+  test("falls back to labels.ovis.workspace (flat or nested) when cwd is missing", () => {
+    const flat = makeAgent({
+      pane_id: "t1",
+      agent: "codex",
+      display_agent: "codex",
+      title: "stale title",
+      cwd: null,
+      labels: { "ovis.workspace": "payments-api" },
+    });
+    expect(agentLabel(flat)).toBe("payments-api Codex");
+
+    const nested = makeAgent({
+      pane_id: "t2",
+      agent: "gemini-cli",
+      display_agent: null,
+      title: "stale title",
+      cwd: null,
+      labels: { ovis: { workspace: "/Users/yu/dev/billing/" } },
+    });
+    expect(agentLabel(nested)).toBe("billing Gemini");
+    expect(extractOvisWorkspace(nested.labels)).toBe("billing");
+  });
+
+  test("falls back to kind + pane_id without leaking terminal title when cwd and workspace are absent", () => {
+    const agent = makeAgent({
+      pane_id: "t4x",
+      agent: "claude-code",
+      display_agent: "claude-code",
+      title: "项目Token用量统计",
+      cwd: null,
+      labels: null,
+    });
+    expect(agentLabel(agent)).toBe("Claude [t4x]");
+    expect(agentLabel(agent)).not.toContain("项目Token用量统计");
+  });
+
+  test("normalizes common agent kinds and preserves unknown kinds", () => {
+    expect(formatAgentKind("claude-code")).toBe("Claude");
+    expect(formatAgentKind("Claude Code")).toBe("Claude");
+    expect(formatAgentKind("codex-cli")).toBe("Codex");
+    expect(formatAgentKind("opencode")).toBe("OpenCode");
+    expect(formatAgentKind("custom-bot")).toBe("custom-bot");
+    expect(formatAgentKind(null)).toBe("agent");
+  });
+
+  test("matchAgent matches cwd/workspace label and kind, but does not match stale terminal title", () => {
+    const agent = makeAgent({
+      pane_id: "t4n",
+      terminal_id: "t4n",
+      agent: "claude-code",
+      display_agent: "claude-code",
+      title: "128与AVP CSV任务分派",
+      cwd: "/Users/yu/dev/whistle",
+    });
+    const map = new Map([[agent.pane_id, agent]]);
+    expect(matchAgent(map, "whistle Claude")?.pane_id).toBe("t4n");
+    expect(matchAgent(map, "whistle")?.pane_id).toBe("t4n");
+    expect(matchAgent(map, "claude")?.pane_id).toBe("t4n");
+    expect(matchAgent(map, "128与AVP")).toBeUndefined();
   });
 });

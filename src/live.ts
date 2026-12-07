@@ -162,7 +162,7 @@ const TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
-        target: { type: Type.STRING, description: "pane_id, agent name, or pane title." },
+        target: { type: Type.STRING, description: "pane_id or agent label (e.g. 'whistle Claude')." },
         lines: { type: Type.INTEGER, description: "Number of recent lines to fetch (default 120, max 300)." },
       },
       required: ["target"],
@@ -176,7 +176,7 @@ const TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
-        target: { type: Type.STRING, description: "pane_id, agent name, or pane title." },
+        target: { type: Type.STRING, description: "pane_id or agent label (e.g. 'whistle Claude')." },
         message: { type: Type.STRING, description: "The clean instruction to send into the agent's prompt box." },
       },
       required: ["target", "message"],

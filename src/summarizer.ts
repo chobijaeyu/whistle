@@ -112,6 +112,7 @@ export function buildSummaryPrompt(
     `Agent: ${label} (status: ${reason}, cwd: ${agent.cwd ?? "unknown"}).`,
     bgLine,
     `Rules:`,
+    `- Refer to the agent as "${label}" when naming it.`,
     `- Summarize ONLY the latest turn's outcome, any errors, and anything requiring the user's decision.`,
     bg
       ? `- Mention briefly that the turn finished while noting the remaining background task(s) by title.`

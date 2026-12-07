@@ -11,7 +11,7 @@ import {
   parseHcEventLine,
   type HcTerminalRow,
 } from "./herdr-core.ts";
-import { AgentStateTracker, matchAgent } from "./herdr.ts";
+import { AgentStateTracker, agentLabel, matchAgent } from "./herdr.ts";
 
 function loadFixture(name: string): HcTerminalRow {
   const path = join(import.meta.dir, "fixtures", name);
@@ -86,6 +86,34 @@ describe("herdr-core mapping", () => {
     expect(parsed.summary).not.toContain("secret-flag");
     expect(parsed.summary).not.toContain("secret-repo");
     expect(parsed.summary).not.toContain("Confidential");
+  });
+
+  test("maps hc ls terminal row with labels.ovis.workspace and detects label changes", () => {
+    const agent = mapHcTerminal({
+      address: "t9",
+      agent: "claude-code",
+      title: "128与AVP CSV任务分派",
+      cwd: null,
+      labels: { "ovis.workspace": "whistle" },
+      state: "live",
+      status: "idle",
+      turn: 4,
+    });
+    expect(agent.labels).toEqual({ "ovis.workspace": "whistle" });
+    expect(agentLabel(agent)).toBe("whistle Claude");
+
+    const prev = new Map([[agent.pane_id, agent]]);
+    const updated = mapHcTerminal({
+      address: "t9",
+      agent: "claude-code",
+      title: "128与AVP CSV任务分派",
+      cwd: null,
+      labels: { "ovis.workspace": "herdr" },
+      state: "live",
+      status: "idle",
+      turn: 4,
+    });
+    expect(haveAgentsChanged(prev, [updated])).toBe(true);
   });
 
   test("haveAgentsChanged detects pane removal, addition, rename, and status updates", () => {

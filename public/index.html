@@ -1537,10 +1537,52 @@
     }
 
     // --- Agents Sidebar ---
-    function shortCwd(cwd) {
-      if (!cwd) return "";
-      const parts = cwd.replace(/\/+$/, "").split("/");
-      return parts[parts.length - 1] || cwd;
+    function shortDirName(raw) {
+      if (typeof raw !== "string") return "";
+      const trimmed = raw.trim().replace(/\/+$/, "");
+      if (!trimmed) return "";
+      const parts = trimmed.split("/");
+      return parts[parts.length - 1] || "";
+    }
+
+    function extractOvisWorkspace(labels) {
+      if (!labels || typeof labels !== "object" || Array.isArray(labels)) return "";
+      const direct = labels["ovis.workspace"];
+      if (typeof direct === "string") {
+        const dir = shortDirName(direct);
+        if (dir) return dir;
+      }
+      const ovis = labels.ovis;
+      if (ovis && typeof ovis === "object" && !Array.isArray(ovis)) {
+        const ws = ovis.workspace;
+        if (typeof ws === "string") {
+          const dir = shortDirName(ws);
+          if (dir) return dir;
+        }
+      }
+      return "";
+    }
+
+    function formatAgentKind(raw) {
+      if (typeof raw !== "string") return "agent";
+      const trimmed = raw.trim();
+      if (!trimmed) return "agent";
+      const key = trimmed.toLowerCase().replace(/[\s_-]+/g, "");
+      if (key === "claude" || key === "claudecode") return "Claude";
+      if (key === "codex" || key === "codexcli") return "Codex";
+      if (key === "gemini" || key === "geminicli") return "Gemini";
+      if (key === "opencode") return "OpenCode";
+      if (key === "aider") return "Aider";
+      if (key === "cursor" || key === "cursoragent") return "Cursor";
+      if (key === "amp") return "Amp";
+      if (key === "goose") return "Goose";
+      return trimmed;
+    }
+
+    function formatAgentLabel(a) {
+      const dir = shortDirName(a.cwd) || extractOvisWorkspace(a.labels);
+      const kind = formatAgentKind(a.display_agent || a.agent);
+      return dir ? `${dir} ${kind}` : `${kind} [${String(a.pane_id || "").slice(0, 6)}]`;
     }
 
     function renderAgents() {
@@ -1548,8 +1590,8 @@
         const pa = STATUS_ORDER[a.agent_status] ?? 3;
         const pb = STATUS_ORDER[b.agent_status] ?? 3;
         if (pa !== pb) return pa - pb;
-        const na = (a.name || a.title || a.pane_id || "").toLowerCase();
-        const nb = (b.name || b.title || b.pane_id || "").toLowerCase();
+        const na = formatAgentLabel(a).toLowerCase();
+        const nb = formatAgentLabel(b).toLowerCase();
         return na.localeCompare(nb);
       });
 
@@ -1590,7 +1632,7 @@
         top.className = "agent-top";
         const name = document.createElement("div");
         name.className = "agent-name";
-        name.textContent = a.name || a.title || a.display_agent || a.agent || a.pane_id;
+        name.textContent = formatAgentLabel(a);
         name.title = name.textContent;
 
         const badge = document.createElement("span");
@@ -1602,9 +1644,9 @@
         bottom.className = "agent-bottom";
         const meta = document.createElement("div");
         meta.className = "agent-meta";
-        const dir = shortCwd(a.cwd);
-        meta.textContent = `${a.display_agent || a.agent || "pane"} · ${dir ? `${dir} · ` : ""}${a.pane_id.slice(0, 6)}`;
-        meta.title = a.cwd || a.pane_id;
+        const dir = shortDirName(a.cwd) || extractOvisWorkspace(a.labels);
+        meta.textContent = `${formatAgentKind(a.display_agent || a.agent)} · ${dir ? `${dir} · ` : ""}${a.pane_id.slice(0, 6)}`;
+        meta.title = a.cwd || dir || a.pane_id;
 
         const isBusy = state.busyPanes.has(a.pane_id) || (state.briefCooldownUntil.get(a.pane_id) || 0) > now;
         const btn = document.createElement("button");

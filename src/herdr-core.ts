@@ -28,6 +28,7 @@ export interface HcTerminalRow {
   name?: string | null;
   title?: string | null;
   cwd?: string | null;
+  labels?: Record<string, unknown> | null;
   state?: string;
   status?: string | { app?: string; state?: string; status?: string; msg?: string; kind?: string } | null;
   status_ms?: number | null;
@@ -132,6 +133,9 @@ export function mapHcTerminal(row: HcTerminalRow): HerdrAgent {
     completion_seq: typeof row.turn === "number" ? row.turn : null,
     focused: false,
   };
+  if (row.labels && typeof row.labels === "object" && !Array.isArray(row.labels)) {
+    mapped.labels = row.labels;
+  }
   if (backgroundPending) {
     mapped.background_pending = backgroundPending;
   }
@@ -257,6 +261,7 @@ export function haveAgentsChanged(prev: ReadonlyMap<string, HerdrAgent>, next: H
       p.cwd !== a.cwd ||
       p.agent !== a.agent ||
       p.display_agent !== a.display_agent ||
+      agentLabel(p) !== agentLabel(a) ||
       !sameBackgroundPending(p.background_pending, a.background_pending)
     ) {
       return true;
@@ -306,6 +311,10 @@ function hasInlineDetail(row: HcTerminalRow): boolean {
 
 function mergeHcRowWithDetail(lsRow: HcTerminalRow, detail: HcTerminalRow): HcTerminalRow {
   const statusApp = typeof detail.status === "object" && detail.status !== null ? (detail.status.app ?? null) : null;
+  const labels =
+    lsRow.labels || detail.labels
+      ? { ...(lsRow.labels ?? {}), ...(detail.labels ?? {}) }
+      : null;
   return {
     ...lsRow,
     ...detail,
@@ -314,6 +323,7 @@ function mergeHcRowWithDetail(lsRow: HcTerminalRow, detail: HcTerminalRow): HcTe
     cwd: detail.cwd ?? lsRow.cwd ?? null,
     title: detail.title ?? lsRow.title ?? null,
     name: detail.name ?? lsRow.name ?? null,
+    labels,
     turn: detail.turn ?? lsRow.turn ?? null,
   };
 }

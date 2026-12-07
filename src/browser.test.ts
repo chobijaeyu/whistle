@@ -58,8 +58,14 @@ function makeElement(id = ""): MockElement {
     querySelectorAll: () => [],
     querySelector: () => makeElement(),
     contains: () => false,
-    append: () => {},
-    appendChild: () => {},
+    append: (...nodes: unknown[]) => {
+      for (const n of nodes) {
+        if (n && typeof n === "object") self.children.push(n as MockElement);
+      }
+    },
+    appendChild: (node: unknown) => {
+      if (node && typeof node === "object") self.children.push(node as MockElement);
+    },
     remove: () => {},
     getContext: () => ({
       clearRect: () => {},
@@ -369,5 +375,54 @@ describe("public/index.html call startup cancellation and mic lifecycle", () => 
     expect(audioMsgs.length).toBe(2);
     expect(audioMsgs[0]?.speech).toBe(false);
     expect(audioMsgs[1]?.speech).toBe(true);
+  });
+
+  test("renders sidebar agent labels using cwd basename or labels.ovis.workspace + kind, never stale title", () => {
+    const h = createBrowserHarness();
+    h.receive({
+      type: "status",
+      herdrConnected: true,
+      agents: [
+        {
+          pane_id: "t4n",
+          terminal_id: "t4n",
+          workspace_id: "default",
+          tab_id: "default",
+          agent: "claude-code",
+          display_agent: "claude-code",
+          name: null,
+          title: "128与AVP CSV任务分派",
+          cwd: "/Users/yu/dev/whistle",
+          agent_status: "working",
+          completion_seq: 1,
+          focused: false,
+        },
+        {
+          pane_id: "t5a",
+          terminal_id: "t5a",
+          workspace_id: "default",
+          tab_id: "default",
+          agent: "codex",
+          display_agent: "codex",
+          name: null,
+          title: "旧会话标题",
+          cwd: null,
+          labels: { "ovis.workspace": "billing" },
+          agent_status: "idle",
+          completion_seq: 2,
+          focused: false,
+        },
+      ],
+      busyPanes: [],
+      pendingBriefs: 0,
+      config: { runtime: "herdr-core", liveModel: "gemini-4-live", summaryModel: "gemini-4-hydrogen", hasApiKey: true },
+    });
+
+    const cards = h.getEl("agentsList").children;
+    expect(cards.length).toBe(2);
+    const names = cards.map((card) => card.children[0]?.children[0]?.textContent ?? "");
+    expect(names).toEqual(["whistle Claude", "billing Codex"]);
+    expect(names.join(" ")).not.toContain("128与AVP CSV任务分派");
+    expect(names.join(" ")).not.toContain("旧会话标题");
   });
 });
