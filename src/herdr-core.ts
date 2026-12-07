@@ -489,15 +489,13 @@ export class HerdrCoreClient implements AgentRuntime {
     if (exactCached && isAgentTerminal(exactCached)) {
       paneId = exactCached.pane_id;
     } else {
-      let resolved = resolveAgentTarget(this.agents.values(), trimmed);
-      if (resolved.kind !== "match") {
-        try {
-          await this.listAgents();
-        } catch {
-          // ignore refresh failure; check cache below
-        }
-        resolved = resolveAgentTarget(this.agents.values(), trimmed);
+      try {
+        await this.listAgents();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`failed to refresh agent list: ${msg}`);
       }
+      const resolved = resolveAgentTarget(this.agents.values(), trimmed);
       if (resolved.kind === "not_found") {
         throw new AgentTargetError("not_found", trimmed);
       }

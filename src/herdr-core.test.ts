@@ -495,4 +495,61 @@ describe("background-only turn completion detection (hc 0.1.23 + Claude Code)", 
     );
     expect(sendCalls.length).toBe(1);
   });
+
+  test("M2 (review2): readAgent refreshes roster before resolving by name, fails on refresh error without stale fallback, and reads directly for exact pane_id", async () => {
+    let lsCalls = 0;
+    let shouldFailLs = false;
+    let terminals: HcTerminalRow[] = [
+      { address: "t4n", agent: "claude-code", cwd: "/Users/yu/bravestudio/daily-work", state: "live", status: "done", turn: 1 },
+    ];
+    const readCalls: string[][] = [];
+
+    const client = new HerdrCoreClient("hc", {
+      runHc: async (args) => {
+        if (args[0] === "ls") {
+          lsCalls += 1;
+          if (shouldFailLs) throw new Error("hc ls exited with code 1: daemon busy");
+          return JSON.stringify({ terminals });
+        }
+        if (args[0] === "read") {
+          readCalls.push(args);
+          return `log from ${args[1]}`;
+        }
+        throw new Error(`unexpected args: ${args.join(" ")}`);
+      },
+    });
+
+    await client.listAgents();
+    expect(lsCalls).toBe(1);
+
+    // 1. Exact cached pane_id reads directly without refreshing.
+    expect(await client.readAgent("t4n", 60)).toBe("log from t4n");
+    expect(lsCalls).toBe(1);
+    expect(readCalls).toEqual([["read", "t4n", "--lines", "60"]]);
+
+    // 2. Second same-dir agent appears; name-based read MUST refresh and return ambiguous without calling hc read.
+    terminals = [
+      ...terminals,
+      { address: "t4w", agent: "claude-code", cwd: "/Users/yu/bravestudio/daily-work", state: "live", status: "done", turn: 2 },
+    ];
+    let ambErr: unknown;
+    try {
+      await client.readAgent("daily-work Claude", 60);
+    } catch (e) {
+      ambErr = e;
+    }
+    expect(ambErr).toBeInstanceOf(AgentTargetError);
+    expect((ambErr as AgentTargetError).reason).toBe("ambiguous");
+    expect((ambErr as AgentTargetError).candidates.map((c) => c.pane_id)).toEqual(["t4n", "t4w"]);
+    expect(readCalls.length).toBe(1);
+
+    // 3. Refresh failure on name-based read MUST fail without using stale cache.
+    terminals = [
+      { address: "t4v", agent: "claude-code", cwd: "/Users/yu/dev/personal-context-server", state: "live", status: "done", turn: 1 },
+    ];
+    await client.listAgents();
+    shouldFailLs = true;
+    await expect(client.readAgent("personal-context-server Claude", 60)).rejects.toThrow("daemon busy");
+    expect(readCalls.length).toBe(1);
+  });
 });
