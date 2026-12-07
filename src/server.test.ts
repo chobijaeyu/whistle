@@ -1,5 +1,105 @@
 import { describe, expect, test } from "bun:test";
-import { BriefGate } from "./server.ts";
+import { MediaModality } from "@google/genai";
+import type { LiveBridgeOptions, LiveOutboundEvent } from "./live.ts";
+import {
+  BriefGate,
+  PendingBriefQueue,
+  VoiceCoordinator,
+  createClientSocketData,
+  selectRemoteCommandTargets,
+  type BridgeFactory,
+  type LiveBridgeLike,
+  type ServerMessage,
+  type VoiceClient,
+} from "./server.ts";
+import type { AgentBrief } from "./summarizer.ts";
+
+function makeBrief(paneId: string, spoken: string): AgentBrief {
+  return {
+    paneId,
+    label: `agent (${paneId})`,
+    status: "done",
+    headline: spoken,
+    spoken,
+    decision: null,
+    model: "gemini-4-hydrogen",
+    timestamp: Date.now(),
+  };
+}
+
+interface MockClient extends VoiceClient {
+  messages: ServerMessage[];
+}
+
+function makeClient(pace: "normal" | "brisk" | "fast" = "brisk"): MockClient {
+  const messages: ServerMessage[] = [];
+  return {
+    data: createClientSocketData(pace),
+    messages,
+    send(raw: string) {
+      messages.push(JSON.parse(raw) as ServerMessage);
+    },
+  };
+}
+
+interface MockBridgeRecord {
+  bridge: LiveBridgeLike;
+  emit: (ev: LiveOutboundEvent) => void;
+  options: LiveBridgeOptions;
+  announced: AgentBrief[][];
+  open: boolean;
+  closed: boolean;
+}
+
+function createControllableBridgeFactory(
+  connectHandler?: (rec: MockBridgeRecord, index: number) => Promise<void>,
+) {
+  const created: MockBridgeRecord[] = [];
+  const factory: BridgeFactory = (emit, options) => {
+    const idx = created.length;
+    const rec: MockBridgeRecord = {
+      emit,
+      options,
+      announced: [],
+      open: false,
+      closed: false,
+      bridge: {
+        isOpen: () => rec.open && !rec.closed,
+        connect: async () => {
+          if (connectHandler) {
+            await connectHandler(rec, idx);
+          } else {
+            rec.open = true;
+            emit({ type: "live_ready", model: "gemini-4-live", resumed: false });
+          }
+        },
+        close: () => {
+          rec.closed = true;
+          rec.open = false;
+        },
+        getResumptionState: () => null,
+        pushAudio: () => {},
+        endAudio: () => {},
+        sendText: () => {},
+        announceBrief: (b) => {
+          if (!rec.open || rec.closed) return false;
+          rec.announced.push([b]);
+          return true;
+        },
+        announceBriefs: (bs) => {
+          if (!rec.open || rec.closed || bs.length === 0) return false;
+          rec.announced.push(bs);
+          return true;
+        },
+        setPace: () => {},
+        updateRoster: () => {},
+      },
+    };
+    created.push(rec);
+    return rec.bridge;
+  };
+  return { factory, created };
+}
 
 describe("BriefGate", () => {
   test("blocks duplicate requests while in-flight", () => {
@@ -18,5 +118,291 @@ describe("BriefGate", () => {
     expect(gate.busyPanes()).toEqual([]);
     expect(gate.tryAcquire("t1", 4999)).toBe(false);
     expect(gate.tryAcquire("t1", 5000)).toBe(true);
+  });
+});
+
+describe("PendingBriefQueue", () => {
+  test("deduplicates by paneId keeping the latest brief and drains cleanly", () => {
+    const q = new PendingBriefQueue(5);
+    q.enqueue(makeBrief("t1", "first"));
+    q.enqueue(makeBrief("t2", "second"));
+    q.enqueue(makeBrief("t1", "updated"));
+    expect(q.size()).toBe(2);
+    const drained = q.drain();
+    expect(drained.map((b) => `${b.paneId}:${b.spoken}`)).toEqual(["t2:second", "t1:updated"]);
+    expect(q.size()).toBe(0);
+  });
+
+  test("caps queue size by dropping oldest entries", () => {
+    const q = new PendingBriefQueue(2);
+    q.enqueue(makeBrief("t1", "a"));
+    q.enqueue(makeBrief("t2", "b"));
+    q.enqueue(makeBrief("t3", "c"));
+    expect(q.size()).toBe(2);
+    expect(q.peekAll().map((b) => b.paneId)).toEqual(["t2", "t3"]);
+  });
+
+  test("requeueIfAbsent restores failed briefs without overwriting newer pane briefs", () => {
+    const q = new PendingBriefQueue(5);
+    q.enqueue(makeBrief("t1", "newer-t1"));
+    q.requeueIfAbsent([makeBrief("t1", "stale-t1"), makeBrief("t2", "failed-t2")]);
+    expect(q.peekAll().map((b) => `${b.paneId}:${b.spoken}`)).toEqual(["t2:failed-t2", "t1:newer-t1"]);
+  });
+});
+
+describe("VoiceCoordinator multi-tab targeting, re-queueing, and session ownership", () => {
+  test("wakes only the single most recently active standby client when multiple tabs are armed", async () => {
+    const queue = new PendingBriefQueue(10);
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({ cooldownSec: 25, pendingBriefs: queue, createBridge: factory });
+
+    const tabA = makeClient();
+    const tabB = makeClient();
+    hub.addClient(tabA);
+    hub.addClient(tabB);
+
+    tabA.data.armed = true;
+    tabA.data.voiceMode = "standby";
+    tabB.data.armed = true;
+    tabB.data.voiceMode = "standby";
+    // Make tabA the most recently active tab.
+    hub.touch(tabA);
+
+    const brief = makeBrief("t1", "build finished");
+    hub.deliverBrief(brief);
+    await Bun.sleep(10);
+
+    // Both receive text brief card, but ONLY tabA is woken and only 1 Live bridge is created.
+    expect(tabA.messages.some((m) => m.type === "brief")).toBe(true);
+    expect(tabB.messages.some((m) => m.type === "brief")).toBe(true);
+    expect(tabA.messages.some((m) => m.type === "wake_call")).toBe(true);
+    expect(tabB.messages.some((m) => m.type === "wake_call")).toBe(false);
+    expect(created.length).toBe(1);
+    expect(created[0]!.announced).toEqual([[brief]]);
+    expect(queue.size()).toBe(0);
+  });
+
+  test("announces brief to only the most recently active open client when multiple tabs are live", async () => {
+    const queue = new PendingBriefQueue(10);
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({ cooldownSec: 25, pendingBriefs: queue, createBridge: factory });
+
+    const tabA = makeClient();
+    const tabB = makeClient();
+    hub.addClient(tabA);
+    hub.addClient(tabB);
+    await hub.openLiveForClient(tabA);
+    await hub.openLiveForClient(tabB);
+    hub.touch(tabA);
+
+    const brief = makeBrief("t3", "lint clean");
+    hub.deliverBrief(brief);
+
+    expect(created[0]!.announced).toEqual([[brief]]);
+    expect(created[1]!.announced).toEqual([]);
+  });
+
+  test("drains briefs in chronological order in one batch when auto-wake connect succeeds", async () => {
+    const queue = new PendingBriefQueue(10);
+    let resolveConnect!: () => void;
+    const { factory, created } = createControllableBridgeFactory((rec) => {
+      return new Promise<void>((resolve) => {
+        resolveConnect = () => {
+          rec.open = true;
+          resolve();
+        };
+      });
+    });
+    const hub = new VoiceCoordinator({ cooldownSec: 25, pendingBriefs: queue, createBridge: factory });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    tab.data.armed = true;
+    tab.data.voiceMode = "standby";
+
+    const b1 = makeBrief("t1", "first");
+    const b2 = makeBrief("t2", "second");
+    hub.deliverBrief(b1);
+    hub.deliverBrief(b2);
+    resolveConnect();
+    await Bun.sleep(10);
+
+    expect(queue.size()).toBe(0);
+    expect(created.length).toBe(1);
+    expect(created[0]!.announced).toEqual([[b1, b2]]);
+  });
+
+  test("keeps brief queued when auto-wake Live connect fails", async () => {
+    const queue = new PendingBriefQueue(10);
+    const { factory, created } = createControllableBridgeFactory(async () => {
+      throw new Error("gemini unavailable");
+    });
+    const hub = new VoiceCoordinator({ cooldownSec: 25, pendingBriefs: queue, createBridge: factory });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    tab.data.armed = true;
+    tab.data.voiceMode = "standby";
+
+    const brief = makeBrief("t1", "tests passed");
+    hub.deliverBrief(brief);
+    await Bun.sleep(10);
+
+    expect(created.length).toBe(1);
+    expect(queue.size()).toBe(1);
+    expect(queue.peekAll()[0]?.paneId).toBe("t1");
+    expect(tab.data.voiceMode).toBe("standby");
+    expect(tab.messages.some((m) => m.type === "error" && m.message.includes("gemini unavailable"))).toBe(true);
+  });
+
+  test("preserves brief order and does not drain queue if client stops while connecting", async () => {
+    const queue = new PendingBriefQueue(10);
+    let resolveConnect!: () => void;
+    const { factory, created } = createControllableBridgeFactory((rec) => {
+      return new Promise<void>((resolve) => {
+        resolveConnect = () => {
+          rec.open = true;
+          resolve();
+        };
+      });
+    });
+    const hub = new VoiceCoordinator({ cooldownSec: 25, pendingBriefs: queue, createBridge: factory });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    tab.data.armed = true;
+    tab.data.voiceMode = "standby";
+
+    const b1 = makeBrief("t1", "first");
+    const b2 = makeBrief("t2", "second");
+    hub.deliverBrief(b1);
+    hub.deliverBrief(b2);
+    expect(created.length).toBe(1);
+    expect(queue.size()).toBe(2);
+
+    // User stops before connect resolves.
+    tab.data.armed = false;
+    hub.enterStandby(tab, "user_stopped");
+    resolveConnect();
+    await Bun.sleep(10);
+
+    expect(String(tab.data.voiceMode)).toBe("idle");
+    expect(tab.data.bridge).toBeNull();
+    expect(queue.peekAll().map((b) => b.paneId)).toEqual(["t1", "t2"]);
+  });
+
+  test("ignores stale live_closed from replaced bridge and flushes briefs on reconnect", async () => {
+    const queue = new PendingBriefQueue(10);
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({ cooldownSec: 25, pendingBriefs: queue, createBridge: factory });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    await hub.openLiveForClient(tab);
+    const oldBridge = created[0]!;
+
+    // Replace bridge by cycling standby -> open
+    hub.enterStandby(tab, "restart");
+    await hub.openLiveForClient(tab);
+    const newBridge = created[1]!;
+
+    // Late live_closed from old bridge must NOT clear new bridge.
+    oldBridge.emit({ type: "live_closed", reason: "late_old" });
+    expect(tab.data.bridge).toBe(newBridge.bridge);
+    expect(tab.data.voiceMode).toBe("active");
+
+    // Simulate brief arriving while newBridge is temporarily not open (mid-reconnect), then onReconnected fires.
+    newBridge.open = false;
+    const queuedBrief = makeBrief("t9", "during reconnect");
+    hub.deliverBrief(queuedBrief);
+    expect(queue.size()).toBe(1);
+
+    newBridge.open = true;
+    newBridge.options.onReconnected?.();
+    expect(queue.size()).toBe(0);
+    expect(newBridge.announced).toEqual([[queuedBrief]]);
+  });
+
+  test("remote toggle stops active tab without starting idle tab; stop reaches all tabs", () => {
+    const activeTab = makeClient();
+    activeTab.data.voiceMode = "active";
+    activeTab.data.lastActiveSeq = 1;
+
+    const idleTab = makeClient();
+    idleTab.data.voiceMode = "idle";
+    idleTab.data.lastActiveSeq = 2;
+
+    expect(selectRemoteCommandTargets([activeTab, idleTab], "toggle")).toEqual([activeTab]);
+    expect(selectRemoteCommandTargets([activeTab, idleTab], "stop")).toEqual([activeTab, idleTab]);
+
+    // When both idle/standby, toggle and start target only the single preferred tab.
+    activeTab.data.voiceMode = "standby";
+    activeTab.data.armed = true;
+    expect(selectRemoteCommandTargets([activeTab, idleTab], "toggle")).toEqual([activeTab]);
+    expect(selectRemoteCommandTargets([activeTab, idleTab], "start")).toEqual([activeTab]);
+  });
+
+  test("silence audio frames (speech=false) do not cancel cooldown, while speech cancels cooldown and pending sleep", async () => {
+    const queue = new PendingBriefQueue(10);
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({
+      cooldownSec: 5,
+      pendingBriefs: queue,
+      createBridge: factory,
+      sleepTimeoutMs: 60,
+      sleepGraceMs: 40,
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    await hub.openLiveForClient(tab);
+    const rec = created[0]!;
+
+    // IN_PROGRESS turn_complete must NOT start cooldown.
+    rec.emit({ type: "turn_complete", interactionStatus: "IN_PROGRESS" });
+    expect(tab.data.voiceMode).toBe("active");
+
+    // Normal turn_complete starts cooldown with cooldownMs.
+    rec.emit({ type: "turn_complete" });
+    expect(tab.data.voiceMode).toBe("cooldown");
+    const cooldownMsg = [...tab.messages].reverse().find((m) => m.type === "voice_state" && m.state === "cooldown");
+    expect(cooldownMsg && cooldownMsg.type === "voice_state" ? cooldownMsg.cooldownMs : null).toBe(5000);
+
+    // Silence frame (Noise Gate off) keeps cooldown running.
+    hub.handleAudio(tab, "AAAA", false);
+    expect(tab.data.voiceMode).toBe("cooldown");
+
+    // Actual speech cancels cooldown.
+    hub.handleAudio(tab, "BBBB", true);
+    expect(tab.data.voiceMode).toBe("active");
+
+    // Pending sleep timer is cancelled by new user speech/text before firing.
+    rec.emit({ type: "sleep_requested", reason: "done" });
+    rec.emit({ type: "turn_complete" });
+    hub.handleText(tab, "wait one more thing");
+    await Bun.sleep(80);
+    expect(tab.data.voiceMode).toBe("active");
+    expect(tab.data.bridge).toBe(rec.bridge);
+
+    hub.removeClient(tab);
+  });
+
+  test("preserves closed tab usage in aggregated usage", () => {
+    const queue = new PendingBriefQueue(10);
+    const hub = new VoiceCoordinator({ cooldownSec: 25, pendingBriefs: queue, createBridge: null });
+    const tab = makeClient();
+    hub.addClient(tab);
+    tab.data.usageTracker.record({
+      promptTokensDetails: [{ modality: MediaModality.TEXT, tokenCount: 1000 }],
+      responseTokensDetails: [{ modality: MediaModality.AUDIO, tokenCount: 500 }],
+    });
+
+    const beforeClose = hub.getAggregatedUsage();
+    hub.removeClient(tab);
+    const afterClose = hub.getAggregatedUsage();
+
+    expect(afterClose.totalTokens).toBe(beforeClose.totalTokens);
+    expect(afterClose.totalTokens).toBe(1500);
+    expect(afterClose.estimatedCostUsd).toBeCloseTo(beforeClose.estimatedCostUsd, 8);
   });
 });

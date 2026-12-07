@@ -146,11 +146,22 @@
       white-space: nowrap;
       transition: border-color 0.2s, color 0.2s, background 0.2s;
     }
+    .state-pill[data-state="standby"] {
+      color: var(--green);
+      border-color: rgba(52, 211, 153, 0.28);
+      background: rgba(52, 211, 153, 0.08);
+    }
     .state-pill[data-state="listening"],
     .state-pill[data-state="user_speaking"] {
       color: var(--green);
       border-color: rgba(52, 211, 153, 0.35);
       background: var(--green-soft);
+    }
+    .state-pill[data-state="cooldown"] {
+      color: var(--accent);
+      border-color: rgba(56, 189, 248, 0.35);
+      background: rgba(56, 189, 248, 0.1);
+      font-variant-numeric: tabular-nums;
     }
     .state-pill[data-state="ai_speaking"] {
       color: var(--accent);
@@ -169,6 +180,38 @@
       color: var(--red);
       border-color: rgba(244, 63, 94, 0.38);
       background: var(--red-soft);
+    }
+
+    .usage-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .usage-pill strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+    .pending-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--amber-soft);
+      border: 1px solid rgba(245, 158, 11, 0.38);
+      color: var(--amber);
+      font-size: 11.5px;
+      font-weight: 600;
+      white-space: nowrap;
     }
 
     /* Buttons */
@@ -978,6 +1021,12 @@
     </div>
 
     <div class="topbar-right">
+      <div id="pendingPill" class="pending-pill" hidden>0 queued</div>
+      <div id="usagePill" class="usage-pill" title="Session Live API token usage & estimated paid-tier cost">
+        <span id="usageTokens">0 tok</span>
+        <span>·</span>
+        <strong id="usageCost">$0.000</strong>
+      </div>
       <div id="statePill" class="state-pill" data-state="idle">
         <span id="stateDot" class="dot"></span>
         <span id="stateLabel">Idle</span>
@@ -1062,13 +1111,17 @@
           </div>
           <h1>Voice Command Console</h1>
           <p id="welcomeSub">Start a live voice link to hear agent briefings, approve decisions, and relay spoken instructions straight to herdr.</p>
-          <button id="welcomeCallBtn" class="welcome-cta" type="button">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/>
-              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
-            </svg>
-            <span>Start Call</span>
-          </button>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center;">
+            <button id="welcomeStandbyBtn" class="welcome-cta" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+              </svg>
+              <span>Arm Standby ($0)</span>
+            </button>
+            <button id="welcomeCallBtn" class="mute-btn" type="button" style="height:40px;padding:0 16px;">
+              <span>Talk Now</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -1079,7 +1132,11 @@
               <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/>
               <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
             </svg>
-            <span id="callBtnLabel">Start Call</span>
+            <span id="callBtnLabel">Talk</span>
+          </button>
+
+          <button id="standbyBtn" class="mute-btn" type="button" title="Arm zero-cost standby so agent updates auto-wake Whistle">
+            <span id="standbyBtnLabel">Standby</span>
           </button>
 
           <button id="muteBtn" class="mute-btn" type="button" disabled>
@@ -1120,6 +1177,10 @@
       backdrop: $("backdrop"),
       herdrDot: $("herdrDot"),
       herdrStatus: $("herdrStatus"),
+      pendingPill: $("pendingPill"),
+      usagePill: $("usagePill"),
+      usageTokens: $("usageTokens"),
+      usageCost: $("usageCost"),
       statePill: $("statePill"),
       stateDot: $("stateDot"),
       stateLabel: $("stateLabel"),
@@ -1136,9 +1197,12 @@
       stream: $("stream"),
       welcome: $("welcome"),
       welcomeSub: $("welcomeSub"),
+      welcomeStandbyBtn: $("welcomeStandbyBtn"),
       welcomeCallBtn: $("welcomeCallBtn"),
       callBtn: $("callBtn"),
       callBtnLabel: $("callBtnLabel"),
+      standbyBtn: $("standbyBtn"),
+      standbyBtnLabel: $("standbyBtnLabel"),
       muteBtn: $("muteBtn"),
       muteBtnLabel: $("muteBtnLabel"),
       waveCanvas: $("waveCanvas"),
@@ -1155,7 +1219,12 @@
       hasApiKey: true,
       liveModel: "-",
       summaryModel: "-",
-      callPhase: "idle", // "idle" | "connecting" | "live"
+      callPhase: "idle", // "idle" | "standby" | "connecting" | "live"
+      voiceMode: "idle", // server voice_state: "idle" | "standby" | "active" | "cooldown"
+      cooldownEndsAt: null,
+      cooldownDeadlinePerf: null,
+      pendingBriefs: 0,
+      usage: null,
       muted: false,
       noiseGate: true,
       gateOpen: false,
@@ -1174,6 +1243,7 @@
     let ws = null;
     let reconnectDelay = 600;
     let reconnectTimer = null;
+    let cooldownTicker = null;
 
     let captureCtx = null;
     let micStream = null;
@@ -1184,21 +1254,64 @@
     let nextPlayAt = 0;
     let activeSources = [];
     let lastLoudAt = 0;
+    let callAttemptId = 0;
 
     let lastAssistantBody = null;
     let lastUserBody = null;
     const runningTools = new Map();
+
+    function formatTokens(n) {
+      if (!n) return "0 tok";
+      if (n >= 1000000) return `${(n / 1000000).toFixed(2)}M tok`;
+      if (n >= 1000) return `${(n / 1000).toFixed(1)}k tok`;
+      return `${n} tok`;
+    }
+
+    function formatUsd(usd) {
+      if (!usd || usd < 0.0005) return "$0.000";
+      if (usd < 0.1) return `$${usd.toFixed(3)}`;
+      return `$${usd.toFixed(2)}`;
+    }
+
+    function playWakeChime() {
+      try {
+        const ctx = ensurePlayCtx();
+        if (ctx.state === "suspended") void ctx.resume();
+        const now = ctx.currentTime;
+        [660, 880].forEach((freq, i) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = "sine";
+          osc.frequency.setValueAtTime(freq, now + i * 0.09);
+          gain.gain.setValueAtTime(0.001, now + i * 0.09);
+          gain.gain.exponentialRampToValueAtTime(0.08, now + i * 0.09 + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.09 + 0.14);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now + i * 0.09);
+          osc.stop(now + i * 0.09 + 0.15);
+        });
+      } catch {}
+    }
 
     // --- Canonical Voice State ---
     function getVoiceState() {
       if (!state.wsConnected) return { key: "disconnected", label: "Reconnecting...", dot: "err pulse" };
       if (!state.hasApiKey) return { key: "no_key", label: "API Key Missing", dot: "err" };
       if (state.callPhase === "connecting") return { key: "connecting", label: "Connecting...", dot: "warn pulse" };
+      if (state.callPhase === "standby") return { key: "standby", label: "Standby ($0)", dot: "ok" };
       if (state.callPhase === "idle") return { key: "idle", label: "Idle", dot: "" };
       if (state.muted) return { key: "muted", label: "Muted", dot: "err" };
       if (state.aiSpeaking) return { key: "ai_speaking", label: "AI Speaking", dot: "accent pulse" };
       if (state.activeTools > 0) return { key: "thinking", label: "Running Tool...", dot: "warn pulse" };
       if (state.userLevel > 0.12 || state.gateOpen) return { key: "user_speaking", label: "You're Speaking", dot: "ok pulse" };
+      if (state.voiceMode === "cooldown" && (state.cooldownDeadlinePerf || state.cooldownEndsAt)) {
+        const remainMs = state.cooldownDeadlinePerf
+          ? state.cooldownDeadlinePerf - performance.now()
+          : state.cooldownEndsAt - Date.now();
+        const left = Math.max(0, Math.ceil(remainMs / 1000));
+        return { key: "cooldown", label: `Hot Mic · ${left}s`, dot: "accent" };
+      }
       return { key: "listening", label: "Listening", dot: "ok" };
     }
 
@@ -1216,24 +1329,44 @@
         el.herdrStatus.textContent = `${state.runtime} offline${state.herdrError ? `: ${state.herdrError}` : ""}`;
       }
 
+      // Pending briefs & usage pills
+      if (state.pendingBriefs > 0) {
+        el.pendingPill.hidden = false;
+        el.pendingPill.textContent = `${state.pendingBriefs} queued`;
+      } else {
+        el.pendingPill.hidden = true;
+      }
+      if (state.usage) {
+        el.usageTokens.textContent = formatTokens(state.usage.totalTokens);
+        el.usageCost.textContent = formatUsd(state.usage.estimatedCostUsd);
+        el.usagePill.title = `Turns: ${state.usage.turns} | Audio in/out: ${state.usage.audioInputTokens}/${state.usage.audioOutputTokens} | Text in/out: ${state.usage.textInputTokens}/${state.usage.textOutputTokens + state.usage.thinkingTokens}`;
+      }
+
       // Voice state pill
       const vs = getVoiceState();
       el.statePill.dataset.state = vs.key;
       el.stateDot.className = `dot ${vs.dot}`.trim();
       el.stateLabel.textContent = vs.label;
 
-      // Primary Call button + Welcome button
+      // Primary Call & Standby buttons
       const isLive = state.callPhase === "live";
+      const isStandby = state.callPhase === "standby";
       const isConnecting = state.callPhase === "connecting";
       const canStart = state.wsConnected && state.hasApiKey && !isConnecting;
 
       el.callBtn.classList.toggle("live", isLive);
-      el.callBtn.disabled = isLive ? false : !canStart;
-      el.callBtnLabel.textContent = isLive ? "End" : isConnecting ? "Connecting..." : "Start Call";
+      el.callBtn.disabled = isLive || isConnecting ? false : !canStart;
+      el.callBtnLabel.textContent = isLive ? "Standby" : isConnecting ? "Cancel" : "Talk";
 
+      el.standbyBtn.disabled = !canStart && !isStandby && !isLive && !isConnecting;
+      el.standbyBtnLabel.textContent = isStandby || isLive || isConnecting ? "Disarm" : "Arm Standby";
+
+      if (el.welcomeStandbyBtn) {
+        el.welcomeStandbyBtn.disabled = !canStart || isLive || isStandby;
+      }
       if (el.welcomeCallBtn) {
         el.welcomeCallBtn.disabled = !canStart || isLive;
-        el.welcomeCallBtn.querySelector("span").textContent = isConnecting ? "Connecting..." : "Start Call";
+        el.welcomeCallBtn.querySelector("span").textContent = isConnecting ? "Connecting..." : "Talk Now";
       }
       if (el.welcomeSub && !state.hasApiKey) {
         el.welcomeSub.textContent = "GEMINI_API_KEY is not set in .env. Add your key and restart whistle to start a voice link.";
@@ -1569,8 +1702,8 @@
       };
     }
 
-    async function startMic() {
-      micStream = await navigator.mediaDevices.getUserMedia({
+    async function startMic(attemptId) {
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
           echoCancellation: true,
@@ -1578,8 +1711,12 @@
           autoGainControl: true,
         },
       });
-      captureCtx = new AudioContext();
-      const source = captureCtx.createMediaStreamSource(micStream);
+      if (attemptId !== callAttemptId) {
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+      const ctx = new AudioContext();
+      const source = ctx.createMediaStreamSource(stream);
 
       const workletCode = `
         class Pcm16Downsampler extends AudioWorkletProcessor {
@@ -1614,11 +1751,24 @@
         registerProcessor("pcm16-downsampler", Pcm16Downsampler);
       `;
       const blobUrl = URL.createObjectURL(new Blob([workletCode], { type: "application/javascript" }));
-      await captureCtx.audioWorklet.addModule(blobUrl);
+      try {
+        await ctx.audioWorklet.addModule(blobUrl);
+      } catch (err) {
+        URL.revokeObjectURL(blobUrl);
+        void ctx.close();
+        stream.getTracks().forEach((t) => t.stop());
+        throw err;
+      }
       URL.revokeObjectURL(blobUrl);
 
-      workletNode = new AudioWorkletNode(captureCtx, "pcm16-downsampler");
-      workletNode.port.onmessage = ({ data }) => {
+      if (attemptId !== callAttemptId) {
+        void ctx.close();
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+
+      const node = new AudioWorkletNode(ctx, "pcm16-downsampler");
+      node.port.onmessage = ({ data }) => {
         const { pcm, rms } = data;
         const normalized = Math.min(1, rms * 8.5);
         state.userLevel = state.muted ? 0 : state.userLevel * 0.45 + normalized * 0.55;
@@ -1627,7 +1777,7 @@
 
         const now = performance.now();
         if (!state.noiseGate) {
-          wsSend({ type: "audio", data: arrayBufferToBase64(pcm) });
+          wsSend({ type: "audio", data: arrayBufferToBase64(pcm), speech: rms >= RMS_THRESHOLD });
           return;
         }
         const prevGate = state.gateOpen;
@@ -1636,7 +1786,7 @@
           lastLoudAt = now;
         }
         if (state.gateOpen) {
-          wsSend({ type: "audio", data: arrayBufferToBase64(pcm) });
+          wsSend({ type: "audio", data: arrayBufferToBase64(pcm), speech: true });
           if (now - lastLoudAt > GATE_HANG_MS) {
             state.gateOpen = false;
             wsSend({ type: "audio_end" });
@@ -1645,8 +1795,12 @@
         if (prevGate !== state.gateOpen) renderChrome();
       };
 
-      source.connect(workletNode);
-      workletNode.connect(captureCtx.destination);
+      micStream = stream;
+      captureCtx = ctx;
+      workletNode = node;
+      source.connect(node);
+      node.connect(ctx.destination);
+      return true;
     }
 
     function stopMic() {
@@ -1721,38 +1875,115 @@
     }
     requestAnimationFrame(drawWave);
 
-    // --- Call Lifecycle ---
-    async function toggleCall() {
-      if (state.callPhase === "idle") {
-        if (!state.wsConnected || !state.hasApiKey) return;
-        state.callPhase = "connecting";
-        renderChrome();
-        try {
-          const ctx = ensurePlayCtx();
-          await ctx.resume();
-          await startMic();
-          wsSend({ type: "start_call", pace: state.speechPace });
-        } catch (err) {
-          stopMic();
-          state.callPhase = "idle";
+    // --- Call Lifecycle (Idle / Standby / Active / Cooldown) ---
+    function stopCooldownTicker() {
+      if (cooldownTicker) { clearInterval(cooldownTicker); cooldownTicker = null; }
+    }
+
+    function syncCooldownTicker() {
+      stopCooldownTicker();
+      if (state.voiceMode === "cooldown" && (state.cooldownDeadlinePerf || state.cooldownEndsAt)) {
+        cooldownTicker = setInterval(() => {
+          if (state.voiceMode !== "cooldown" || (!state.cooldownDeadlinePerf && !state.cooldownEndsAt)) {
+            stopCooldownTicker();
+            return;
+          }
           renderChrome();
-          appendError(`Microphone error: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      } else if (state.callPhase === "live") {
-        wsSend({ type: "stop_call" });
-        endCallLocally();
+        }, 500);
       }
     }
 
-    function endCallLocally() {
-      state.callPhase = "idle";
+    async function armStandby() {
+      if (!state.wsConnected || !state.hasApiKey) return;
+      try {
+        const ctx = ensurePlayCtx();
+        await ctx.resume();
+        hideWelcome();
+        state.callPhase = "standby";
+        state.voiceMode = "standby";
+        renderChrome();
+        wsSend({ type: "arm_standby", pace: state.speechPace });
+      } catch (err) {
+        appendError(`Audio error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    async function startActiveCall(sendStartMessage = true) {
+      if (!state.wsConnected || !state.hasApiKey) return;
+      if (state.callPhase === "live" || state.callPhase === "connecting") return;
+      const wasStandby = state.callPhase === "standby" || state.voiceMode === "standby";
+      const attemptId = ++callAttemptId;
+      state.callPhase = "connecting";
+      renderChrome();
+      try {
+        const ctx = ensurePlayCtx();
+        await ctx.resume();
+        if (attemptId !== callAttemptId) return;
+        const micReady = await startMic(attemptId);
+        if (!micReady || attemptId !== callAttemptId) return;
+        if (sendStartMessage) {
+          wsSend({ type: "start_call", pace: state.speechPace });
+        }
+      } catch (err) {
+        if (attemptId !== callAttemptId) return;
+        stopMic();
+        if (wasStandby) {
+          enterStandbyLocally(!sendStartMessage, "mic_error");
+        } else {
+          disarmLocally(!sendStartMessage);
+        }
+        appendError(`Microphone error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    function enterStandbyLocally(notifyServer = true, reason = undefined) {
+      callAttemptId += 1;
+      stopCooldownTicker();
+      state.callPhase = "standby";
+      state.voiceMode = "standby";
+      state.cooldownEndsAt = null;
+      state.cooldownDeadlinePerf = null;
       state.muted = false;
       state.activeTools = 0;
       stopMic();
       flushPlayback();
       lastAssistantBody = null;
       lastUserBody = null;
+      if (notifyServer) wsSend(reason ? { type: "enter_standby", reason } : { type: "enter_standby" });
       renderChrome();
+    }
+
+    function disarmLocally(notifyServer = true) {
+      callAttemptId += 1;
+      stopCooldownTicker();
+      state.callPhase = "idle";
+      state.voiceMode = "idle";
+      state.cooldownEndsAt = null;
+      state.cooldownDeadlinePerf = null;
+      state.muted = false;
+      state.activeTools = 0;
+      stopMic();
+      flushPlayback();
+      lastAssistantBody = null;
+      lastUserBody = null;
+      if (notifyServer) wsSend({ type: "disarm" });
+      renderChrome();
+    }
+
+    async function toggleCall() {
+      if (state.callPhase === "idle" || state.callPhase === "standby") {
+        await startActiveCall(true);
+      } else if (state.callPhase === "live" || state.callPhase === "connecting") {
+        enterStandbyLocally(true);
+      }
+    }
+
+    async function toggleStandby() {
+      if (state.callPhase === "standby" || state.callPhase === "live" || state.callPhase === "connecting") {
+        disarmLocally(true);
+      } else if (state.callPhase === "idle") {
+        await armStandby();
+      }
     }
 
     function toggleMute() {
@@ -1799,12 +2030,49 @@
           state.hasApiKey = Boolean(msg.config?.hasApiKey);
           state.agents = msg.agents || [];
           state.busyPanes = new Set(msg.busyPanes || []);
+          state.pendingBriefs = Number(msg.pendingBriefs || 0);
           renderChrome();
           renderAgents();
         } else if (msg.type === "brief_state") {
           state.busyPanes = new Set(msg.busyPanes || []);
           renderAgents();
+        } else if (msg.type === "pending_briefs") {
+          state.pendingBriefs = Number(msg.count || 0);
+          renderChrome();
+        } else if (msg.type === "usage") {
+          state.usage = msg.usage;
+          renderChrome();
+        } else if (msg.type === "voice_state") {
+          state.voiceMode = msg.state || "idle";
+          state.cooldownEndsAt = msg.cooldownEndsAt || null;
+          state.cooldownDeadlinePerf =
+            typeof msg.cooldownMs === "number" && msg.cooldownMs > 0
+              ? performance.now() + msg.cooldownMs
+              : null;
+          if (msg.state === "standby" && state.callPhase !== "standby") {
+            enterStandbyLocally(false);
+          } else if (msg.state === "idle" && state.callPhase !== "idle") {
+            disarmLocally(false);
+          } else {
+            syncCooldownTicker();
+            renderChrome();
+          }
+        } else if (msg.type === "wake_call") {
+          playWakeChime();
+          hideWelcome();
+          void startActiveCall(false);
+        } else if (msg.type === "remote_command") {
+          if (msg.action === "start") {
+            void startActiveCall(true);
+          } else if (msg.action === "stop") {
+            if (state.callPhase === "live" || state.callPhase === "connecting") {
+              enterStandbyLocally(true);
+            }
+          } else if (msg.action === "toggle") {
+            void toggleCall();
+          }
         } else if (msg.type === "live_ready") {
+          if (state.callPhase !== "connecting" && state.callPhase !== "live") return;
           state.callPhase = "live";
           hideWelcome();
           renderChrome();
@@ -1835,15 +2103,22 @@
           renderChrome();
         } else if (msg.type === "error") {
           appendError(msg.message);
-          if (state.callPhase === "connecting") endCallLocally();
+          if (state.callPhase === "connecting") {
+            if (state.voiceMode === "standby") enterStandbyLocally(false);
+            else disarmLocally(false);
+          }
         } else if (msg.type === "live_closed") {
-          if (state.callPhase !== "idle") endCallLocally();
+          if (state.callPhase === "live" || state.callPhase === "connecting") {
+            if (state.voiceMode === "standby") enterStandbyLocally(false);
+            else disarmLocally(false);
+          }
         }
       };
 
       ws.onclose = () => {
+        callAttemptId += 1;
         state.wsConnected = false;
-        if (state.callPhase !== "idle") endCallLocally();
+        if (state.callPhase !== "idle") disarmLocally(false);
         renderChrome();
         renderAgents();
         reconnectTimer = setTimeout(() => {
@@ -1855,7 +2130,9 @@
 
     // --- UI Event Wiring ---
     el.callBtn.onclick = toggleCall;
-    el.welcomeCallBtn.onclick = toggleCall;
+    el.standbyBtn.onclick = toggleStandby;
+    el.welcomeStandbyBtn.onclick = armStandby;
+    el.welcomeCallBtn.onclick = () => void startActiveCall(true);
     el.muteBtn.onclick = toggleMute;
 
     el.clearBtn.onclick = () => {

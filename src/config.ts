@@ -11,12 +11,16 @@ export interface WhistleConfig {
   liveModel: string;
   liveVoice: string | null;
   liveThinking: ThinkingLevel;
+  liveTriggerTokens: number;
+  liveTargetTokens: number;
+  cooldownSec: number;
   speechPace: SpeechPace;
   summaryModel: string;
   summaryThinking: ThinkingLevel;
   language: string;
   runtime: RuntimeChoice;
   hcBin: string | null;
+  hcPollMs: number;
   herdrSocket: string;
   host: string;
   port: number;
@@ -46,6 +50,13 @@ function parseRuntime(raw: string | undefined): RuntimeChoice {
   return "auto";
 }
 
+function parseIntClamped(raw: string | undefined, fallback: number, min: number, max: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(n)));
+}
+
 export function parseSpeechPace(raw: string | undefined, fallback: SpeechPace = "brisk"): SpeechPace {
   const v = raw?.trim().toLowerCase();
   if (v === "normal" || v === "brisk" || v === "fast") return v;
@@ -55,18 +66,27 @@ export function parseSpeechPace(raw: string | undefined, fallback: SpeechPace = 
 export function loadConfig(env: Record<string, string | undefined> = process.env): WhistleConfig {
   const defaultSocket = join(homedir(), ".config", "herdr", "herdr.sock");
   const port = Number(env["WHISTLE_PORT"] ?? 7327);
+  const liveTriggerTokens = parseIntClamped(env["WHISTLE_LIVE_TRIGGER_TOKENS"], 25000, 4000, 120000);
+  const liveTargetTokens = Math.min(
+    liveTriggerTokens - 1000,
+    parseIntClamped(env["WHISTLE_LIVE_TARGET_TOKENS"], 8000, 2000, 100000),
+  );
   return {
     geminiApiKey: text(env["GEMINI_API_KEY"]) ?? "",
     apiVersion: text(env["WHISTLE_API_VERSION"]) ?? "v1beta",
     liveModel: text(env["WHISTLE_LIVE_MODEL"]) ?? "gemini-4-live",
     liveVoice: text(env["WHISTLE_LIVE_VOICE"]),
     liveThinking: parseThinking(env["WHISTLE_LIVE_THINKING"], ThinkingLevel.MINIMAL),
+    liveTriggerTokens,
+    liveTargetTokens,
+    cooldownSec: parseIntClamped(env["WHISTLE_COOLDOWN_SEC"], 25, 0, 300),
     speechPace: parseSpeechPace(env["WHISTLE_SPEECH_PACE"], "brisk"),
     summaryModel: text(env["WHISTLE_SUMMARY_MODEL"]) ?? "gemini-4-hydrogen",
     summaryThinking: parseThinking(env["WHISTLE_SUMMARY_THINKING"], ThinkingLevel.LOW),
     language: text(env["WHISTLE_LANGUAGE"]) ?? "zh-CN",
     runtime: parseRuntime(env["WHISTLE_RUNTIME"] ?? env["OVIS_RUNTIME"]),
     hcBin: text(env["WHISTLE_HC_BIN"]) ?? text(env["OVIS_HC_BIN"]),
+    hcPollMs: parseIntClamped(env["WHISTLE_HC_POLL_MS"], 3000, 500, 60000),
     herdrSocket: text(env["HERDR_SOCKET"]) ?? defaultSocket,
     host: text(env["WHISTLE_HOST"]) ?? "127.0.0.1",
     port: Number.isFinite(port) && port > 0 ? port : 7327,

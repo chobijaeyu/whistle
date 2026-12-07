@@ -2,6 +2,12 @@ import { createConnection, type Socket } from "node:net";
 
 export type AgentStatus = "idle" | "working" | "blocked" | "done" | "unknown";
 
+export interface BackgroundPendingInfo {
+  msg: string;
+  tasks: string[];
+  status_ms: number | null;
+}
+
 export interface HerdrAgent {
   pane_id: string;
   terminal_id: string;
@@ -15,6 +21,7 @@ export interface HerdrAgent {
   agent_status: AgentStatus;
   completion_seq: number | null;
   focused: boolean;
+  background_pending?: BackgroundPendingInfo | null;
 }
 
 export interface AgentReadyEvent {
@@ -77,6 +84,22 @@ export class AgentStateTracker {
     this.seen.delete(paneId);
   }
 
+  getTracked(paneId: string): TrackedState | undefined {
+    return this.seen.get(paneId);
+  }
+
+  prune(activePaneIds: Iterable<string>): number {
+    const keep = new Set(activePaneIds);
+    let removed = 0;
+    for (const id of this.seen.keys()) {
+      if (!keep.has(id)) {
+        this.seen.delete(id);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   observe(agent: HerdrAgent): "done" | "blocked" | null {
     const prev = this.seen.get(agent.pane_id);
     const next: TrackedState = { status: agent.agent_status, completionSeq: agent.completion_seq };
@@ -89,7 +112,12 @@ export class AgentStateTracker {
     if (agent.agent_status === "done" && prev.status !== "done") {
       return "done";
     }
-    // Some agents transition working -> idle with an incremented completion_seq.
+    // Standard CLI agent lifecycle (e.g. herdr-core): working -> idle means the turn completed,
+    // even when turn/completion_seq was incremented at prompt submission rather than completion.
+    if (prev.status === "working" && agent.agent_status === "idle") {
+      return "done";
+    }
+    // Fast turns may not be caught in "working" between polls, but completion_seq still advances.
     if (
       agent.completion_seq !== null &&
       agent.completion_seq !== prev.completionSeq &&

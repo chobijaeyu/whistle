@@ -1,6 +1,22 @@
 import { describe, expect, test } from "bun:test";
-import { mapHcTerminal, normalizeHcStatus } from "./herdr-core.ts";
-import { matchAgent } from "./herdr.ts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  BACKGROUND_ONLY_MSG_RE,
+  HerdrCoreClient,
+  detectBackgroundPending,
+  haveAgentsChanged,
+  mapHcTerminal,
+  normalizeHcStatus,
+  parseHcEventLine,
+  type HcTerminalRow,
+} from "./herdr-core.ts";
+import { AgentStateTracker, matchAgent } from "./herdr.ts";
+
+function loadFixture(name: string): HcTerminalRow {
+  const path = join(import.meta.dir, "fixtures", name);
+  return JSON.parse(readFileSync(path, "utf8")) as HcTerminalRow;
+}
 
 describe("herdr-core mapping", () => {
   test("maps hc ls terminal row to HerdrAgent", () => {
@@ -19,9 +35,15 @@ describe("herdr-core mapping", () => {
     expect(agent.completion_seq).toBe(63);
   });
 
-  test("normalizes object and error statuses", () => {
+  test("normalizes object, error, and alias statuses", () => {
     expect(normalizeHcStatus({ state: "working" })).toBe("working");
+    expect(normalizeHcStatus({ status: "running" })).toBe("working");
+    expect(normalizeHcStatus("thinking")).toBe("working");
     expect(normalizeHcStatus("error")).toBe("blocked");
+    expect(normalizeHcStatus("needs_input")).toBe("blocked");
+    expect(normalizeHcStatus("waiting")).toBe("blocked");
+    expect(normalizeHcStatus("completed")).toBe("done");
+    expect(normalizeHcStatus("ready")).toBe("idle");
     expect(normalizeHcStatus(null)).toBe("unknown");
   });
 
@@ -35,5 +57,271 @@ describe("herdr-core mapping", () => {
     expect(matchAgent(map, "t1")?.pane_id).toBe("t1");
     expect(matchAgent(map, "codex")?.pane_id).toBe("t2");
     expect(matchAgent(map, "api")?.pane_id).toBe("t1");
+  });
+
+  test("parseHcEventLine detects heartbeats and strips sensitive context from diagnostic summaries", () => {
+    const hb = parseHcEventLine(JSON.stringify({ method: "heartbeat", seq: 12922 }));
+    expect(hb.isHeartbeat).toBe(true);
+    expect(hb.seq).toBe(12922);
+
+    const statusLine = JSON.stringify({
+      method: "status",
+      seq: 12925,
+      params: {
+        terminal: "t4n",
+        argv: ["claude", "--secret-flag"],
+        cwd: "/Users/private/secret-repo",
+        data: {
+          status: { state: "working", app: "claude-code" },
+          records: [{ title: "Confidential task title" }],
+        },
+      },
+    });
+    const parsed = parseHcEventLine(statusLine);
+    expect(parsed.isHeartbeat).toBe(false);
+    expect(parsed.seq).toBe(12925);
+    expect(parsed.terminal).toBe("t4n");
+    expect(parsed.state).toBe("working");
+    expect(parsed.summary).toBe("kind=status seq=12925 terminal=t4n state=working");
+    expect(parsed.summary).not.toContain("secret-flag");
+    expect(parsed.summary).not.toContain("secret-repo");
+    expect(parsed.summary).not.toContain("Confidential");
+  });
+
+  test("haveAgentsChanged detects pane removal, addition, rename, and status updates", () => {
+    const t1 = mapHcTerminal({ address: "t1", agent: "claude-code", cwd: "/tmp/api", status: "working", turn: 1 });
+    const t2 = mapHcTerminal({ address: "t2", agent: "codex", cwd: "/tmp/web", status: "idle", turn: 2 });
+    const prev = new Map([
+      [t1.pane_id, t1],
+      [t2.pane_id, t2],
+    ]);
+
+    expect(haveAgentsChanged(prev, [t1, t2])).toBe(false);
+    expect(haveAgentsChanged(prev, [t1])).toBe(true); // removed t2
+    expect(haveAgentsChanged(prev, [t1, { ...t2, title: "renamed" }])).toBe(true);
+
+    const tracker = new AgentStateTracker();
+    tracker.seed([t1, t2]);
+    expect(tracker.prune(["t1"])).toBe(1);
+    expect(tracker.prune(["t1"])).toBe(0);
+  });
+});
+
+describe("background-only turn completion detection (hc 0.1.23 + Claude Code)", () => {
+  test("t4x fixture (turn finished, 1 monitor still running) normalizes to done with background_pending", () => {
+    const t4x = loadFixture("hc-get-t4x.json");
+    const agent = mapHcTerminal(t4x);
+
+    expect(agent.pane_id).toBe("t4x");
+    expect(agent.agent).toBe("claude-code");
+    expect(agent.title).toBe("项目Token用量统计");
+    expect(agent.completion_seq).toBe(1);
+    expect(agent.agent_status).toBe("done");
+    expect(agent.background_pending).toEqual({
+      msg: "1 monitor still running",
+      tasks: ["/tmp/x.log 新增行"],
+      status_ms: 1796635129133,
+    });
+  });
+
+  test("t4n fixture (actively working with 2 background tasks) remains working", () => {
+    const t4n = loadFixture("hc-get-t4n.json");
+    const agent = mapHcTerminal(t4n);
+
+    expect(agent.pane_id).toBe("t4n");
+    expect(agent.agent).toBe("claude-code");
+    expect(agent.title).toBe("128与AVP CSV任务分派");
+    expect(agent.completion_seq).toBe(814);
+    expect(agent.agent_status).toBe("working");
+    expect(agent.background_pending).toBeUndefined();
+  });
+
+  test("BACKGROUND_ONLY_MSG_RE matches background-only summaries and rejects active action messages", () => {
+    expect(BACKGROUND_ONLY_MSG_RE.test("1 monitor still running")).toBe(true);
+    expect(BACKGROUND_ONLY_MSG_RE.test("2 monitors still running")).toBe(true);
+    expect(BACKGROUND_ONLY_MSG_RE.test("1 background task still running")).toBe(true);
+    expect(BACKGROUND_ONLY_MSG_RE.test("2 background shells still running")).toBe(true);
+    expect(BACKGROUND_ONLY_MSG_RE.test("1 monitor, 2 shells still running")).toBe(true);
+    expect(BACKGROUND_ONLY_MSG_RE.test("1 monitor and 1 subagent still running")).toBe(true);
+
+    expect(BACKGROUND_ONLY_MSG_RE.test("Saving hc samples and dispatch agy")).toBe(false);
+    expect(BACKGROUND_ONLY_MSG_RE.test("Checking why 1 monitor still running")).toBe(false);
+    expect(BACKGROUND_ONLY_MSG_RE.test("1 monitor still running while editing")).toBe(false);
+    expect(BACKGROUND_ONLY_MSG_RE.test("")).toBe(false);
+  });
+
+  test("does not classify as done when matching msg has no active working records", () => {
+    const noRecords = detectBackgroundPending({
+      status: { app: "claude-code", state: "working", msg: "1 monitor still running" },
+      status_ms: 1000,
+      records: {},
+    });
+    expect(noRecords).toBeNull();
+
+    const idleRecords = detectBackgroundPending({
+      status: { app: "claude-code", state: "working", msg: "1 monitor still running" },
+      status_ms: 1000,
+      records: { r1: { app: "claude-code", state: "done", title: "old" } },
+    });
+    expect(idleRecords).toBeNull();
+  });
+
+  test("triggers once per turn: count drop (2->1) does not re-fire, returning to working or turn bump starts a new turn", () => {
+    const t4x = loadFixture("hc-get-t4x.json");
+    const tracker = new AgentStateTracker();
+
+    const activeTurn1 = mapHcTerminal({
+      ...t4x,
+      status: { app: "claude-code", state: "working", msg: "Analyzing token usage" },
+    });
+    expect(activeTurn1.agent_status).toBe("working");
+    tracker.seed([activeTurn1]);
+
+    // Turn 1 ends with 2 monitors still running -> fires once.
+    const twoMonitors = mapHcTerminal({
+      ...t4x,
+      status: { app: "claude-code", state: "working", msg: "2 monitors still running" },
+      status_ms: 1796635129000,
+      records: {
+        a: { app: "claude-code", state: "working", title: "Monitor A" },
+        b: { app: "claude-code", state: "working", title: "Monitor B" },
+      },
+    });
+    expect(twoMonitors.agent_status).toBe("done");
+    expect(tracker.observe(twoMonitors)).toBe("done");
+
+    // Repeated heartbeat with identical snapshot -> no re-fire.
+    expect(tracker.observe(twoMonitors)).toBeNull();
+
+    // Background count drops 2 -> 1 (msg & status_ms change, same turn=1) -> must NOT re-fire.
+    const oneMonitor = mapHcTerminal(t4x);
+    expect(oneMonitor.agent_status).toBe("done");
+    expect(tracker.observe(oneMonitor)).toBeNull();
+
+    // Agent resumes real work (msg no longer matches still running) -> working, then finishes again -> fires.
+    const resumedWork = mapHcTerminal({
+      ...t4x,
+      status: { app: "claude-code", state: "working", msg: "Processing new log lines" },
+      status_ms: 1796635135000,
+    });
+    expect(resumedWork.agent_status).toBe("working");
+    expect(tracker.observe(resumedWork)).toBeNull();
+
+    const finishedAgain = mapHcTerminal({
+      ...t4x,
+      status_ms: 1796635140000,
+    });
+    expect(finishedAgain.agent_status).toBe("done");
+    expect(tracker.observe(finishedAgain)).toBe("done");
+    expect(tracker.observe(finishedAgain)).toBeNull();
+
+    // Fast turn whose working state was missed between polls, indicated by turn 1 -> 2 -> fires.
+    const turn2Done = mapHcTerminal({
+      ...t4x,
+      turn: 2,
+      status_ms: 1796635150000,
+    });
+    expect(tracker.observe(turn2Done)).toBe("done");
+    expect(tracker.observe(turn2Done)).toBeNull();
+  });
+
+  test("HerdrCoreClient enriches only working terminals with 2s per-terminal rate limit and concurrency cap", async () => {
+    const t4x = loadFixture("hc-get-t4x.json");
+    const t4n = loadFixture("hc-get-t4n.json");
+
+    let clock = 10_000;
+    let lsRows: HcTerminalRow[] = [
+      { address: "t2q", agent: "zsh", state: "live", turn: 0 },
+      { address: "t4v", agent: "claude-code", state: "live", status: "done", turn: 30 },
+      { address: "t4w", agent: "claude-code", state: "live", status: "idle", turn: 1 },
+      { address: "t4x", agent: "claude-code", state: "live", status: "working", turn: 1 },
+      { address: "t4n", agent: "claude-code", state: "live", status: "working", turn: 814 },
+    ];
+    const getCalls: string[] = [];
+
+    const client = new HerdrCoreClient("hc", {
+      getMinIntervalMs: 2000,
+      getConcurrency: 2,
+      now: () => clock,
+      runHc: async (args) => {
+        if (args[0] === "ls") {
+          return JSON.stringify({ terminals: lsRows });
+        }
+        if (args[0] === "get") {
+          const addr = args[1]!;
+          getCalls.push(addr);
+          if (addr === "t4x") return JSON.stringify(t4x);
+          if (addr === "t4n") return JSON.stringify(t4n);
+        }
+        throw new Error(`unexpected hc args: ${args.join(" ")}`);
+      },
+    });
+
+    // First call: only t4x and t4n (status=working) trigger hc get.
+    const first = await client.listAgents();
+    expect(getCalls).toEqual(["t4x", "t4n"]);
+    expect(first.find((a) => a.pane_id === "t4x")?.agent_status).toBe("done");
+    expect(first.find((a) => a.pane_id === "t4x")?.background_pending?.tasks).toEqual(["/tmp/x.log 新增行"]);
+    expect(first.find((a) => a.pane_id === "t4n")?.agent_status).toBe("working");
+    expect(first.find((a) => a.pane_id === "t4n")?.background_pending).toBeUndefined();
+
+    // Within 2s window (+500ms): no repeat hc get, cached background_pending preserved.
+    clock += 500;
+    const second = await client.listAgents();
+    expect(getCalls).toEqual(["t4x", "t4n"]);
+    expect(second.find((a) => a.pane_id === "t4x")?.agent_status).toBe("done");
+
+    // Leaving working clears cached detail so re-entering working inside 2s doesn't reuse stale done state.
+    clock += 500; // +1000ms total
+    lsRows = lsRows.map((r) => (r.address === "t4x" ? { ...r, status: "idle" } : r));
+    const afterIdle = await client.listAgents();
+    expect(afterIdle.find((a) => a.pane_id === "t4x")?.agent_status).toBe("idle");
+
+    clock += 200; // +1200ms total (still < 2000ms since first fetch)
+    lsRows = lsRows.map((r) => (r.address === "t4x" ? { ...r, status: "working" } : r));
+    const reentered = await client.listAgents();
+    expect(getCalls).toEqual(["t4x", "t4n"]);
+    expect(reentered.find((a) => a.pane_id === "t4x")?.agent_status).toBe("working");
+
+    // After 2s window (+2000ms from first fetch): hc get runs again.
+    clock = 12_000;
+    const third = await client.listAgents();
+    expect(getCalls).toEqual(["t4x", "t4n", "t4x", "t4n"]);
+    expect(third.find((a) => a.pane_id === "t4x")?.agent_status).toBe("done");
+  });
+
+  test("HerdrCoreClient caps concurrent hc get calls across many working terminals", async () => {
+    const rows: HcTerminalRow[] = Array.from({ length: 10 }, (_, i) => ({
+      address: `w${i}`,
+      agent: "claude-code",
+      state: "live",
+      status: "working",
+      turn: 1,
+    }));
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const client = new HerdrCoreClient("hc", {
+      getConcurrency: 3,
+      runHc: async (args) => {
+        if (args[0] === "ls") return JSON.stringify({ terminals: rows });
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await Bun.sleep(5);
+        inFlight -= 1;
+        return JSON.stringify({
+          address: args[1],
+          state: "live",
+          turn: 1,
+          status: { app: "claude-code", state: "working", msg: "Running tests" },
+          records: {},
+        });
+      },
+    });
+
+    const agents = await client.listAgents();
+    expect(agents.length).toBe(10);
+    expect(maxInFlight).toBeLessThanOrEqual(3);
+    expect(maxInFlight).toBe(3);
   });
 });
