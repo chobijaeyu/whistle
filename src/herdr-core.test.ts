@@ -19,9 +19,15 @@ describe("herdr-core mapping", () => {
     expect(agent.completion_seq).toBe(63);
   });
 
-  test("normalizes object and error statuses", () => {
+  test("normalizes object, error, and alias statuses", () => {
     expect(normalizeHcStatus({ state: "working" })).toBe("working");
+    expect(normalizeHcStatus({ status: "running" })).toBe("working");
+    expect(normalizeHcStatus("thinking")).toBe("working");
     expect(normalizeHcStatus("error")).toBe("blocked");
+    expect(normalizeHcStatus("needs_input")).toBe("blocked");
+    expect(normalizeHcStatus("waiting")).toBe("blocked");
+    expect(normalizeHcStatus("completed")).toBe("done");
+    expect(normalizeHcStatus("ready")).toBe("idle");
     expect(normalizeHcStatus(null)).toBe("unknown");
   });
 

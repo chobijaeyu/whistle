@@ -5,19 +5,134 @@ import {
   Type,
   type FunctionDeclaration,
   type LiveServerMessage,
+  type ModalityTokenCount,
   type Session,
+  type UsageMetadata,
 } from "@google/genai";
 import type { SpeechPace, WhistleConfig } from "./config.ts";
 import { agentLabel, type AgentRuntime, type HerdrAgent } from "./herdr.ts";
 import { cleanTranscript, type AgentBrief } from "./summarizer.ts";
 
+/** Official Gemini Live API session resumption handle lifetime (2 hours). */
+export const RESUMPTION_TTL_MS = 2 * 60 * 60 * 1000;
+
+/** Paid-tier Gemini 4 Live rates (USD per 1M tokens). */
+export const LIVE_RATES_PER_M = {
+  audioInput: 3.0,
+  audioOutput: 12.0,
+  textInput: 0.75,
+  textOutput: 4.5,
+  mediaInput: 1.0,
+} as const;
+
+export interface UsageSnapshot {
+  audioInputTokens: number;
+  textInputTokens: number;
+  mediaInputTokens: number;
+  audioOutputTokens: number;
+  textOutputTokens: number;
+  thinkingTokens: number;
+  totalTokens: number;
+  turns: number;
+  estimatedCostUsd: number;
+}
+
+export class UsageTracker {
+  private audioInputTokens = 0;
+  private textInputTokens = 0;
+  private mediaInputTokens = 0;
+  private audioOutputTokens = 0;
+  private textOutputTokens = 0;
+  private thinkingTokens = 0;
+  private turns = 0;
+
+  private addInputDetails(details: ModalityTokenCount[] | undefined, fallbackTotal: number | undefined): void {
+    if (details && details.length > 0) {
+      for (const item of details) {
+        const count = item.tokenCount ?? 0;
+        if (count <= 0) continue;
+        const mod = String(item.modality ?? "").toUpperCase();
+        if (mod === "AUDIO") this.audioInputTokens += count;
+        else if (mod === "IMAGE" || mod === "VIDEO") this.mediaInputTokens += count;
+        else this.textInputTokens += count;
+      }
+      return;
+    }
+    if (fallbackTotal && fallbackTotal > 0) {
+      this.textInputTokens += fallbackTotal;
+    }
+  }
+
+  private addOutputDetails(details: ModalityTokenCount[] | undefined, fallbackTotal: number | undefined): void {
+    if (details && details.length > 0) {
+      for (const item of details) {
+        const count = item.tokenCount ?? 0;
+        if (count <= 0) continue;
+        const mod = String(item.modality ?? "").toUpperCase();
+        if (mod === "AUDIO") this.audioOutputTokens += count;
+        else this.textOutputTokens += count;
+      }
+      return;
+    }
+    if (fallbackTotal && fallbackTotal > 0) {
+      this.audioOutputTokens += fallbackTotal;
+    }
+  }
+
+  record(meta: UsageMetadata): UsageSnapshot {
+    this.turns += 1;
+    this.addInputDetails(meta.promptTokensDetails, meta.promptTokenCount);
+    this.addInputDetails(meta.toolUsePromptTokensDetails, meta.toolUsePromptTokenCount);
+    this.addOutputDetails(meta.responseTokensDetails, meta.responseTokenCount);
+    if (meta.thoughtsTokenCount && meta.thoughtsTokenCount > 0) {
+      this.thinkingTokens += meta.thoughtsTokenCount;
+    }
+    return this.snapshot();
+  }
+
+  snapshot(): UsageSnapshot {
+    const totalTokens =
+      this.audioInputTokens +
+      this.textInputTokens +
+      this.mediaInputTokens +
+      this.audioOutputTokens +
+      this.textOutputTokens +
+      this.thinkingTokens;
+    const estimatedCostUsd =
+      (this.audioInputTokens * LIVE_RATES_PER_M.audioInput +
+        this.textInputTokens * LIVE_RATES_PER_M.textInput +
+        this.mediaInputTokens * LIVE_RATES_PER_M.mediaInput +
+        this.audioOutputTokens * LIVE_RATES_PER_M.audioOutput +
+        (this.textOutputTokens + this.thinkingTokens) * LIVE_RATES_PER_M.textOutput) /
+      1_000_000;
+    return {
+      audioInputTokens: this.audioInputTokens,
+      textInputTokens: this.textInputTokens,
+      mediaInputTokens: this.mediaInputTokens,
+      audioOutputTokens: this.audioOutputTokens,
+      textOutputTokens: this.textOutputTokens,
+      thinkingTokens: this.thinkingTokens,
+      totalTokens,
+      turns: this.turns,
+      estimatedCostUsd,
+    };
+  }
+}
+
+export interface ResumptionState {
+  handle: string;
+  updatedAt: number;
+}
+
 export type LiveOutboundEvent =
-  | { type: "live_ready"; model: string }
+  | { type: "live_ready"; model: string; resumed: boolean }
   | { type: "audio"; data: string; mimeType: string }
   | { type: "interrupted" }
   | { type: "turn_complete" }
   | { type: "transcript"; role: "user" | "assistant"; text: string }
   | { type: "tool_call"; name: string; args: Record<string, unknown>; status: "running" | "done" | "error"; summary?: string }
+  | { type: "usage"; usage: UsageSnapshot }
+  | { type: "sleep_requested"; reason?: string }
   | { type: "error"; message: string }
   | { type: "live_closed"; reason?: string };
 
@@ -56,6 +171,18 @@ const TOOLS: FunctionDeclaration[] = [
       required: ["target", "message"],
     },
   },
+  {
+    name: "sleep_companion",
+    description:
+      "End the active voice link and return Whistle to zero-cost standby mode when the user indicates they are done talking (e.g. '好了', '先这样', '退下', '休息吧', 'that's all', 'go to sleep').",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        reason: { type: Type.STRING, description: "Optional short reason for entering standby." },
+      },
+    },
+  },
 ];
 
 const PACE_INSTRUCTIONS: Record<SpeechPace, string> = {
@@ -84,10 +211,18 @@ function buildSystemInstruction(config: WhistleConfig, agents: HerdrAgent[], pac
     `3. When the user gives you an instruction for an agent, clarify if the target pane is ambiguous; otherwise call send_to_agent with a clean, well-structured prompt and briefly confirm you sent it.`,
     `4. Never auto-approve risky/destructive shell actions (e.g. force push, rm -rf, production deploy) without explicit spoken confirmation.`,
     `5. If the user asks "what happened" or about a specific error, call read_agent_detail to inspect the pane and summarize the exact point.`,
+    `6. If the user says they are done for now (e.g. "好了", "先这样", "退下", "挂了吧", "that's all", "go to sleep"), give a very brief sign-off (2 to 5 words) and call sleep_companion to enter standby.`,
     ``,
     `Current herdr agents:`,
     roster,
   ].join("\n");
+}
+
+export interface LiveBridgeOptions {
+  pace?: SpeechPace;
+  resumption?: ResumptionState | null;
+  usageTracker?: UsageTracker;
+  onResumptionUpdate?: (state: ResumptionState) => void;
 }
 
 export class LiveBridge {
@@ -95,45 +230,75 @@ export class LiveBridge {
   private readonly config: WhistleConfig;
   private readonly herdr: AgentRuntime;
   private readonly emit: (event: LiveOutboundEvent) => void;
+  private readonly usageTracker: UsageTracker;
+  private readonly onResumptionUpdate?: (state: ResumptionState) => void;
   private pace: SpeechPace;
   private session: Session | null = null;
+  private resumption: ResumptionState | null;
   private closed = false;
+  private reconnecting = false;
+  private reconnectAttempts = 0;
 
   constructor(
     ai: GoogleGenAI,
     config: WhistleConfig,
     herdr: AgentRuntime,
     emit: (event: LiveOutboundEvent) => void,
-    pace: SpeechPace = config.speechPace,
+    options: LiveBridgeOptions = {},
   ) {
     this.ai = ai;
     this.config = config;
     this.herdr = herdr;
     this.emit = emit;
-    this.pace = pace;
+    this.pace = options.pace ?? config.speechPace;
+    this.resumption = options.resumption ?? null;
+    this.usageTracker = options.usageTracker ?? new UsageTracker();
+    this.onResumptionUpdate = options.onResumptionUpdate;
   }
 
   isOpen(): boolean {
     return this.session !== null && !this.closed;
   }
 
+  getResumptionState(): ResumptionState | null {
+    return this.getValidResumption();
+  }
+
+  private getValidResumption(now = Date.now()): ResumptionState | null {
+    if (!this.resumption) return null;
+    if (now - this.resumption.updatedAt >= RESUMPTION_TTL_MS) {
+      this.resumption = null;
+      return null;
+    }
+    return this.resumption;
+  }
+
   async connect(): Promise<void> {
     if (!this.config.geminiApiKey) {
       throw new Error("GEMINI_API_KEY is not set. Add it to .env and restart whistle.");
     }
+    this.closed = false;
+    await this.openSession(false);
+  }
 
+  private async openSession(isReconnect: boolean): Promise<void> {
     const agents = this.herdr.getCachedAgents();
     const speechConfig = this.config.liveVoice
       ? { voiceConfig: { prebuiltVoiceConfig: { voiceName: this.config.liveVoice } } }
       : undefined;
+    const validResumption = this.getValidResumption();
 
-    this.session = await this.ai.live.connect({
+    const session = await this.ai.live.connect({
       model: this.config.liveModel,
       config: {
         responseModalities: [Modality.AUDIO],
         ...(speechConfig ? { speechConfig } : {}),
         thinkingConfig: { thinkingLevel: this.config.liveThinking },
-        contextWindowCompression: { slidingWindow: {} },
+        contextWindowCompression: {
+          triggerTokens: String(this.config.liveTriggerTokens),
+          slidingWindow: { targetTokens: String(this.config.liveTargetTokens) },
+        },
+        sessionResumption: validResumption ? { handle: validResumption.handle } : {},
         inputAudioTranscription: {},
         outputAudioTranscription: {},
         systemInstruction: buildSystemInstruction(this.config, agents, this.pace),
@@ -147,14 +312,61 @@ export class LiveBridge {
           this.emit({ type: "error", message: err.message || "Gemini Live WebSocket error" });
         },
         onclose: (event: CloseEvent) => {
-          this.session = null;
-          if (!this.closed) {
-            this.emit({ type: "live_closed", reason: event.reason || `code ${event.code}` });
+          if (this.session === session) this.session = null;
+          if (this.closed || this.reconnecting) return;
+          if (this.getValidResumption() && this.reconnectAttempts < 2) {
+            console.warn(
+              `[whistle:live] unexpected close (${event.reason || `code ${event.code}`}), attempting seamless resume...`,
+            );
+            void this.reconnectSeamlessly("unexpected_close");
+            return;
           }
+          this.emit({ type: "live_closed", reason: event.reason || `code ${event.code}` });
         },
       },
     });
-    this.emit({ type: "live_ready", model: this.config.liveModel });
+
+    if (this.closed) {
+      try {
+        session.close();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    this.session = session;
+    this.reconnectAttempts = 0;
+    if (!isReconnect) {
+      this.emit({ type: "live_ready", model: this.config.liveModel, resumed: Boolean(validResumption) });
+    }
+  }
+
+  private async reconnectSeamlessly(reason: "go_away" | "unexpected_close"): Promise<void> {
+    if (this.closed || this.reconnecting) return;
+    this.reconnecting = true;
+    this.reconnectAttempts += 1;
+    const oldSession = this.session;
+    this.session = null;
+    if (oldSession) {
+      try {
+        oldSession.close();
+      } catch {
+        // ignore close race
+      }
+    }
+    try {
+      await this.openSession(true);
+      console.log(`[whistle:live] seamlessly resumed after ${reason}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[whistle:live] seamless resume failed after ${reason}:`, msg);
+      if (!this.closed) {
+        this.emit({ type: "live_closed", reason: `resume_failed: ${msg}` });
+      }
+    } finally {
+      this.reconnecting = false;
+    }
   }
 
   pushAudio(base64Pcm16: string): void {
@@ -223,6 +435,25 @@ export class LiveBridge {
   }
 
   private handleMessage(message: LiveServerMessage): void {
+    if (message.sessionResumptionUpdate?.newHandle) {
+      const nextState: ResumptionState = {
+        handle: message.sessionResumptionUpdate.newHandle,
+        updatedAt: Date.now(),
+      };
+      this.resumption = nextState;
+      this.onResumptionUpdate?.(nextState);
+    }
+
+    if (message.goAway) {
+      console.log(`[whistle:live] GoAway received (timeLeft=${message.goAway.timeLeft ?? "unknown"}), reconnecting...`);
+      void this.reconnectSeamlessly("go_away");
+    }
+
+    if (message.usageMetadata) {
+      const usage = this.usageTracker.record(message.usageMetadata);
+      this.emit({ type: "usage", usage });
+    }
+
     const content = message.serverContent;
     if (content) {
       if (content.interrupted) {
@@ -291,6 +522,18 @@ export class LiveBridge {
           sent: message,
         };
         summary = `sent to ${updated ? agentLabel(updated) : target}`;
+      } else if (name === "sleep_companion") {
+        const reason = typeof args["reason"] === "string" ? args["reason"].trim() : undefined;
+        result = { ok: true, mode: "standby" };
+        summary = reason ? `standby (${reason})` : "entering standby";
+        this.emit({ type: "tool_call", name, args, status: "done", summary });
+        if (this.session && !this.closed) {
+          this.session.sendToolResponse({
+            functionResponses: [{ id, name, response: result }],
+          });
+        }
+        this.emit({ type: "sleep_requested", reason });
+        return;
       } else {
         throw new Error(`Unknown tool: ${name}`);
       }

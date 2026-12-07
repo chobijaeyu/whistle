@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import {
   AgentStateTracker,
   HerdrClient,
+  agentLabel,
   matchAgent,
   type AgentRuntime,
   type AgentStatus,
@@ -19,17 +20,45 @@ export interface HcTerminalRow {
   title?: string | null;
   cwd?: string | null;
   state?: string;
-  status?: string | { state?: string; msg?: string; kind?: string } | null;
+  status?: string | { state?: string; status?: string; msg?: string; kind?: string } | null;
   turn?: number | null;
 }
 
-const VALID_STATUS = new Set<AgentStatus>(["idle", "working", "blocked", "done", "unknown"]);
+const STATUS_ALIASES: Record<string, AgentStatus> = {
+  idle: "idle",
+  ready: "idle",
+  working: "working",
+  running: "working",
+  busy: "working",
+  thinking: "working",
+  in_progress: "working",
+  blocked: "blocked",
+  error: "blocked",
+  waiting: "blocked",
+  needs_input: "blocked",
+  approval: "blocked",
+  permission: "blocked",
+  attention: "blocked",
+  done: "done",
+  completed: "done",
+  complete: "done",
+  finished: "done",
+  unknown: "unknown",
+};
+
+const warnedUnknownStatuses = new Set<string>();
 
 export function normalizeHcStatus(raw: HcTerminalRow["status"]): AgentStatus {
-  const s = typeof raw === "string" ? raw : raw?.state;
+  const s = typeof raw === "string" ? raw : (raw?.state ?? raw?.status);
   if (!s) return "unknown";
-  if (s === "error") return "blocked";
-  return VALID_STATUS.has(s as AgentStatus) ? (s as AgentStatus) : "unknown";
+  const key = s.trim().toLowerCase();
+  const mapped = STATUS_ALIASES[key];
+  if (mapped) return mapped;
+  if (!warnedUnknownStatuses.has(key)) {
+    warnedUnknownStatuses.add(key);
+    console.warn(`[whistle:hc] unrecognized raw status "${s}" — mapped to "unknown"`);
+  }
+  return "unknown";
 }
 
 export function mapHcTerminal(row: HcTerminalRow): HerdrAgent {
@@ -70,22 +99,28 @@ export function resolveHcBin(env: Record<string, string | undefined> = process.e
 
 /**
  * Adapter for herdr-core (`hc` 0.1.x), the runtime used by the Herdr desktop app and Ovis.
- * Uses `hc ls --json`, `hc read`, `hc send`, and `hc events --json`.
+ * Uses `hc ls --json`, `hc read`, `hc send`, and `hc events --json` with a periodic fallback poll
+ * so status transitions are never silently missed if `hc events` buffers or omits status changes.
  */
 export class HerdrCoreClient implements AgentRuntime {
   readonly kind = "herdr-core" as const;
   private readonly hcBin: string;
+  private readonly pollMs: number;
   private readonly tracker = new AgentStateTracker();
   private readonly agents = new Map<string, HerdrAgent>();
   private eventsProc: Bun.Subprocess<"ignore", "pipe", "pipe"> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private syncTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private syncInFlight = false;
+  private syncQueued = false;
   private stopped = false;
   private connected = false;
   private listeners: HerdrListeners = {};
 
-  constructor(hcBin: string) {
+  constructor(hcBin: string, pollMs = 3000) {
     this.hcBin = hcBin;
+    this.pollMs = pollMs;
   }
 
   isConnected(): boolean {
@@ -160,6 +195,7 @@ export class HerdrCoreClient implements AgentRuntime {
       clearTimeout(this.syncTimer);
       this.syncTimer = null;
     }
+    this.stopPoll();
     if (this.eventsProc) {
       try {
         this.eventsProc.kill();
@@ -177,6 +213,21 @@ export class HerdrCoreClient implements AgentRuntime {
     this.listeners.onConnectionChange?.(value, error);
   }
 
+  private startPoll(): void {
+    if (this.pollTimer || this.pollMs <= 0) return;
+    this.pollTimer = setInterval(() => {
+      if (this.stopped || !this.connected) return;
+      void this.syncAndDetectTransitions("poll");
+    }, this.pollMs);
+  }
+
+  private stopPoll(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
   private scheduleReconnect(): void {
     if (this.stopped || this.reconnectTimer) return;
     this.reconnectTimer = setTimeout(() => {
@@ -185,11 +236,11 @@ export class HerdrCoreClient implements AgentRuntime {
     }, 3000);
   }
 
-  private scheduleSync(): void {
+  private scheduleSync(source: "event" | "poll" = "event"): void {
     if (this.stopped || this.syncTimer) return;
     this.syncTimer = setTimeout(() => {
       this.syncTimer = null;
-      void this.syncAndDetectTransitions();
+      void this.syncAndDetectTransitions(source);
     }, 150);
   }
 
@@ -201,6 +252,12 @@ export class HerdrCoreClient implements AgentRuntime {
       this.tracker.seed(initial);
       this.setConnected(true);
       this.listeners.onAgentsChange?.(initial);
+      console.log(
+        `[whistle:hc] seeded ${initial.length} agent(s): ${
+          initial.map((a) => `${a.pane_id}:${a.agent_status}(turn=${a.completion_seq ?? "-"})`).join(", ") || "none"
+        }`,
+      );
+      this.startPoll();
     } catch (err) {
       if (this.stopped) return;
       this.setConnected(false, err instanceof Error ? err.message : String(err));
@@ -217,8 +274,8 @@ export class HerdrCoreClient implements AgentRuntime {
         stderr: "pipe",
       });
     } catch (err) {
-      this.setConnected(false, err instanceof Error ? err.message : String(err));
-      this.scheduleReconnect();
+      if (this.stopped) return;
+      console.warn(`[whistle:hc] failed to spawn hc events (${String(err)}); relying on ${this.pollMs}ms fallback poll`);
       return;
     }
     this.eventsProc = proc;
@@ -228,6 +285,8 @@ export class HerdrCoreClient implements AgentRuntime {
       if (this.eventsProc === proc) this.eventsProc = null;
       if (this.stopped) return;
       const errText = await new Response(proc.stderr).text().catch(() => "");
+      console.warn(`[whistle:hc] hc events exited (code=${code})${errText.trim() ? `: ${errText.trim()}` : ""}`);
+      this.stopPoll();
       this.setConnected(false, errText.trim() || `hc events exited (${code})`);
       this.scheduleReconnect();
     });
@@ -244,8 +303,12 @@ export class HerdrCoreClient implements AgentRuntime {
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? "";
-        if (lines.some((l) => l.trim().length > 0)) {
-          this.scheduleSync();
+        const nonEmpty = lines.map((l) => l.trim()).filter((l) => l.length > 0);
+        if (nonEmpty.length > 0) {
+          for (const line of nonEmpty) {
+            console.log(`[whistle:hc] event: ${line.length > 200 ? `${line.slice(0, 200)}…` : line}`);
+          }
+          this.scheduleSync("event");
         }
       }
     } catch {
@@ -255,20 +318,51 @@ export class HerdrCoreClient implements AgentRuntime {
     }
   }
 
-  private async syncAndDetectTransitions(): Promise<void> {
+  private async syncAndDetectTransitions(source: "event" | "poll"): Promise<void> {
     if (this.stopped) return;
-    let list: HerdrAgent[];
-    try {
-      list = await this.listAgents();
-    } catch {
+    if (this.syncInFlight) {
+      this.syncQueued = true;
       return;
     }
-    this.listeners.onAgentsChange?.(list);
+    this.syncInFlight = true;
+    try {
+      let list: HerdrAgent[];
+      try {
+        list = await this.listAgents();
+      } catch (err) {
+        console.warn(`[whistle:hc] listAgents failed (${source}):`, err instanceof Error ? err.message : String(err));
+        return;
+      }
 
-    for (const agent of list) {
-      const reason = this.tracker.observe(agent);
-      if (reason) {
-        this.listeners.onAgentReady?.({ agent, reason });
+      this.tracker.prune(list.map((a) => a.pane_id));
+      let changed = false;
+
+      for (const agent of list) {
+        const prev = this.tracker.getTracked(agent.pane_id);
+        const reason = this.tracker.observe(agent);
+        const statusChanged = !prev || prev.status !== agent.agent_status || prev.completionSeq !== agent.completion_seq;
+        if (statusChanged) {
+          changed = true;
+          console.log(
+            `[whistle:hc] ${source} ${agent.pane_id} (${agentLabel(agent)}): ` +
+              `${prev ? `${prev.status}(turn=${prev.completionSeq ?? "-"})` : "new"} -> ` +
+              `${agent.agent_status}(turn=${agent.completion_seq ?? "-"})` +
+              `${reason ? ` => READY(${reason})` : ""}`,
+          );
+        }
+        if (reason) {
+          this.listeners.onAgentReady?.({ agent, reason });
+        }
+      }
+
+      if (changed || source === "event") {
+        this.listeners.onAgentsChange?.(list);
+      }
+    } finally {
+      this.syncInFlight = false;
+      if (this.syncQueued && !this.stopped) {
+        this.syncQueued = false;
+        void this.syncAndDetectTransitions("event");
       }
     }
   }
@@ -281,10 +375,10 @@ export function createRuntime(config: WhistleConfig): AgentRuntime {
   if (config.runtime === "herdr-core") {
     const bin = config.hcBin ?? resolveHcBin();
     if (!bin) throw new Error("WHISTLE_RUNTIME=herdr-core was requested, but hc binary was not found");
-    return new HerdrCoreClient(bin);
+    return new HerdrCoreClient(bin, config.hcPollMs);
   }
   // auto: prefer herdr-core (hc) when present, matching Ovis default for Herdr desktop users
   const bin = config.hcBin ?? resolveHcBin();
-  if (bin) return new HerdrCoreClient(bin);
+  if (bin) return new HerdrCoreClient(bin, config.hcPollMs);
   return new HerdrClient(config.herdrSocket);
 }
