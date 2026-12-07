@@ -286,4 +286,17 @@ describe("LiveBridge session ownership and lifecycle", () => {
     expect(events).toContainEqual({ type: "turn_complete", interactionStatus: "IN_PROGRESS" });
     bridge.close();
   });
+
+  test("includes remaining background tasks in announceBrief payload", async () => {
+    const { ai, handles } = createMockGenAI();
+    const bridge = new LiveBridge(ai, makeTestConfig(), makeStubRuntime(), () => {});
+
+    await bridge.connect();
+    const brief = { ...makeBrief("t4x", "这一轮已答完"), backgroundTasks: ["/tmp/x.log 新增行"] };
+    expect(bridge.announceBrief(brief)).toBe(true);
+
+    const payload = JSON.stringify(handles[0]!.sentClientContent[0]);
+    expect(payload).toContain("Background still running: /tmp/x.log 新增行");
+    bridge.close();
+  });
 });

@@ -1,6 +1,6 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import type { WhistleConfig } from "./config.ts";
-import { agentLabel, type HerdrAgent } from "./herdr.ts";
+import { agentLabel, type BackgroundPendingInfo, type HerdrAgent } from "./herdr.ts";
 
 export interface AgentBrief {
   paneId: string;
@@ -9,6 +9,7 @@ export interface AgentBrief {
   headline: string;
   decision: string | null;
   spoken: string;
+  backgroundTasks?: string[];
   model: string;
   timestamp: number;
 }
@@ -72,6 +73,59 @@ const BRIEF_SCHEMA = {
   required: ["status", "headline", "spoken"],
 };
 
+export function formatFallbackSpoken(
+  label: string,
+  reason: "done" | "blocked",
+  backgroundPending?: BackgroundPendingInfo | null,
+): string {
+  if (reason === "blocked") {
+    return `${label} 正等待你的确认或输入，请看下屏幕。`;
+  }
+  if (backgroundPending) {
+    const tasks = backgroundPending.tasks.map((t) => t.trim()).filter((t) => t.length > 0);
+    if (tasks.length > 0) {
+      return `${label} 这一轮已答完，后台还有 ${tasks.length} 个任务在运行：${tasks.join("、")}。`;
+    }
+    return `${label} 这一轮已答完，后台仍有任务在运行（${backgroundPending.msg}）。`;
+  }
+  return `${label} 刚完成了一轮任务。`;
+}
+
+export function buildSummaryPrompt(
+  config: Pick<WhistleConfig, "language">,
+  agent: HerdrAgent,
+  reason: "done" | "blocked",
+  cleaned: string,
+): string {
+  const label = agentLabel(agent);
+  const bg = agent.background_pending;
+  const bgTasks = bg?.tasks.map((t) => t.trim()).filter((t) => t.length > 0) ?? [];
+  const bgLine = bg
+    ? bgTasks.length > 0
+      ? `Background tasks still running (${bg.msg}): ${bgTasks.join("; ")}.`
+      : `Background tasks still running: ${bg.msg}.`
+    : null;
+
+  return [
+    `You are a concise briefing assistant for a software engineer managing coding agents.`,
+    `Target spoken language: ${config.language}.`,
+    `Agent: ${label} (status: ${reason}, cwd: ${agent.cwd ?? "unknown"}).`,
+    bgLine,
+    `Rules:`,
+    `- Summarize ONLY the latest turn's outcome, any errors, and anything requiring the user's decision.`,
+    bg
+      ? `- Mention briefly that the turn finished while noting the remaining background task(s) by title.`
+      : null,
+    `- Never read code, diffs, file paths verbatim unless a filename/error is essential to decide.`,
+    `- Keep 'spoken' natural, direct, and under 3 short sentences, as if talking to a colleague.`,
+    ``,
+    `Recent terminal output:`,
+    cleaned,
+  ]
+    .filter((line): line is string => line !== null)
+    .join("\n");
+}
+
 export async function summarizeAgentOutput(
   ai: GoogleGenAI,
   config: WhistleConfig,
@@ -81,10 +135,10 @@ export async function summarizeAgentOutput(
 ): Promise<AgentBrief> {
   const label = agentLabel(agent);
   const cleaned = cleanTranscript(rawText);
-  const fallbackSpoken =
-    reason === "blocked"
-      ? `${label} 正等待你的确认或输入，请看下屏幕。`
-      : `${label} 刚完成了一轮任务。`;
+  const backgroundTasks =
+    agent.background_pending?.tasks.map((t) => t.trim()).filter((t) => t.length > 0) ?? [];
+  const bgMeta = backgroundTasks.length > 0 ? { backgroundTasks } : {};
+  const fallbackSpoken = formatFallbackSpoken(label, reason, agent.background_pending);
 
   if (!cleaned) {
     return {
@@ -94,23 +148,13 @@ export async function summarizeAgentOutput(
       headline: fallbackSpoken,
       decision: reason === "blocked" ? "等待确认" : null,
       spoken: fallbackSpoken,
+      ...bgMeta,
       model: "none",
       timestamp: Date.now(),
     };
   }
 
-  const prompt = [
-    `You are a concise briefing assistant for a software engineer managing coding agents.`,
-    `Target spoken language: ${config.language}.`,
-    `Agent: ${label} (status: ${reason}, cwd: ${agent.cwd ?? "unknown"}).`,
-    `Rules:`,
-    `- Summarize ONLY the latest turn's outcome, any errors, and anything requiring the user's decision.`,
-    `- Never read code, diffs, file paths verbatim unless a filename/error is essential to decide.`,
-    `- Keep 'spoken' natural, direct, and under 3 short sentences, as if talking to a colleague.`,
-    ``,
-    `Recent terminal output:`,
-    cleaned,
-  ].join("\n");
+  const prompt = buildSummaryPrompt(config, agent, reason, cleaned);
 
   try {
     const response = await ai.models.generateContent({
@@ -138,6 +182,7 @@ export async function summarizeAgentOutput(
       headline: parsed.headline?.trim() || spoken,
       decision: parsed.decision?.trim() || null,
       spoken,
+      ...bgMeta,
       model: config.summaryModel,
       timestamp: Date.now(),
     };
@@ -150,6 +195,7 @@ export async function summarizeAgentOutput(
       headline: fallbackSpoken,
       decision: reason === "blocked" ? "需要查看详情" : null,
       spoken: fallbackSpoken,
+      ...bgMeta,
       model: `${config.summaryModel} (fallback)`,
       timestamp: Date.now(),
     };

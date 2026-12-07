@@ -8,10 +8,19 @@ import {
   matchAgent,
   type AgentRuntime,
   type AgentStatus,
+  type BackgroundPendingInfo,
   type HerdrAgent,
   type HerdrListeners,
 } from "./herdr.ts";
 import type { WhistleConfig } from "./config.ts";
+
+export interface HcRecordStatus {
+  app?: string;
+  state?: string;
+  status?: string;
+  title?: string;
+  msg?: string;
+}
 
 export interface HcTerminalRow {
   address: string;
@@ -20,9 +29,20 @@ export interface HcTerminalRow {
   title?: string | null;
   cwd?: string | null;
   state?: string;
-  status?: string | { state?: string; status?: string; msg?: string; kind?: string } | null;
+  status?: string | { app?: string; state?: string; status?: string; msg?: string; kind?: string } | null;
+  status_ms?: number | null;
+  records?: Record<string, HcRecordStatus> | null;
   turn?: number | null;
 }
+
+/**
+ * Observed under herdr-core (hc 0.1.23) + Claude Code when a foreground turn has finished
+ * and only background monitors/shells/tasks remain (real sample: status.msg = "1 monitor still running").
+ * Intentionally strict and anchored: any non-matching message stays "working" (prefer false
+ * negative over misclassifying an active turn such as "Saving hc samples and dispatch agy").
+ */
+export const BACKGROUND_ONLY_MSG_RE =
+  /^\d+\s+(?:background\s+)?(?:monitors?|shells?|tasks?|subagents?|agents?)(?:\s*(?:,|and)\s*\d+\s+(?:background\s+)?(?:monitors?|shells?|tasks?|subagents?|agents?))*\s+still\s+running$/i;
 
 const STATUS_ALIASES: Record<string, AgentStatus> = {
   idle: "idle",
@@ -61,17 +81,50 @@ export function normalizeHcStatus(raw: HcTerminalRow["status"]): AgentStatus {
   return "unknown";
 }
 
+export function detectBackgroundPending(
+  row: Pick<HcTerminalRow, "status" | "status_ms" | "records">,
+): BackgroundPendingInfo | null {
+  if (normalizeHcStatus(row.status) !== "working") return null;
+  if (!row.status || typeof row.status !== "object") return null;
+
+  const msg = typeof row.status.msg === "string" ? row.status.msg.trim() : "";
+  if (!msg || !BACKGROUND_ONLY_MSG_RE.test(msg)) return null;
+
+  const records = row.records;
+  if (!records || typeof records !== "object" || Array.isArray(records)) return null;
+
+  let activeCount = 0;
+  const tasks: string[] = [];
+  for (const rec of Object.values(records)) {
+    if (!rec || typeof rec !== "object") continue;
+    const recState = normalizeHcStatus(rec.state ?? rec.status ?? null);
+    if (recState !== "working") continue;
+    activeCount += 1;
+    const title = typeof rec.title === "string" ? rec.title.trim() : "";
+    if (title) tasks.push(title);
+  }
+  if (activeCount === 0) return null;
+
+  const statusMs =
+    typeof row.status_ms === "number" && Number.isFinite(row.status_ms) ? row.status_ms : null;
+
+  return { msg, tasks, status_ms: statusMs };
+}
+
 export function mapHcTerminal(row: HcTerminalRow): HerdrAgent {
   const cwd = row.cwd ?? null;
   const fallbackTitle = cwd ? basename(cwd) : null;
-  const status = normalizeHcStatus(row.status);
-  return {
+  const statusApp = typeof row.status === "object" && row.status !== null ? (row.status.app ?? null) : null;
+  const agentName = row.agent ?? statusApp;
+  const backgroundPending = detectBackgroundPending(row);
+  const status: AgentStatus = backgroundPending ? "done" : normalizeHcStatus(row.status);
+  const mapped: HerdrAgent = {
     pane_id: row.address,
     terminal_id: row.address,
     workspace_id: "default",
     tab_id: "default",
-    agent: row.agent ?? null,
-    display_agent: row.agent ?? null,
+    agent: agentName,
+    display_agent: agentName,
     name: row.name ?? null,
     title: row.title?.trim() || fallbackTitle,
     cwd,
@@ -79,6 +132,10 @@ export function mapHcTerminal(row: HcTerminalRow): HerdrAgent {
     completion_seq: typeof row.turn === "number" ? row.turn : null,
     focused: false,
   };
+  if (backgroundPending) {
+    mapped.background_pending = backgroundPending;
+  }
+  return mapped;
 }
 
 export interface ParsedHcEvent {
@@ -174,6 +231,19 @@ export function parseHcEventLine(line: string): ParsedHcEvent {
   };
 }
 
+function sameBackgroundPending(
+  a: BackgroundPendingInfo | null | undefined,
+  b: BackgroundPendingInfo | null | undefined,
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if (a.msg !== b.msg || a.status_ms !== b.status_ms || a.tasks.length !== b.tasks.length) return false;
+  for (let i = 0; i < a.tasks.length; i++) {
+    if (a.tasks[i] !== b.tasks[i]) return false;
+  }
+  return true;
+}
+
 export function haveAgentsChanged(prev: ReadonlyMap<string, HerdrAgent>, next: HerdrAgent[]): boolean {
   if (prev.size !== next.length) return true;
   for (const a of next) {
@@ -186,7 +256,8 @@ export function haveAgentsChanged(prev: ReadonlyMap<string, HerdrAgent>, next: H
       p.title !== a.title ||
       p.cwd !== a.cwd ||
       p.agent !== a.agent ||
-      p.display_agent !== a.display_agent
+      p.display_agent !== a.display_agent ||
+      !sameBackgroundPending(p.background_pending, a.background_pending)
     ) {
       return true;
     }
@@ -210,17 +281,59 @@ export function resolveHcBin(env: Record<string, string | undefined> = process.e
   return null;
 }
 
+export type HcRunner = (args: string[], timeoutMs?: number) => Promise<string>;
+
+export interface HerdrCoreClientOptions {
+  pollMs?: number;
+  getMinIntervalMs?: number;
+  getConcurrency?: number;
+  now?: () => number;
+  runHc?: HcRunner;
+}
+
+interface CachedTerminalDetail {
+  fetchedAt: number;
+  turn: number | null;
+  detail: HcTerminalRow | null;
+}
+
+const DEFAULT_HC_GET_MIN_INTERVAL_MS = 2000;
+const DEFAULT_HC_GET_CONCURRENCY = 4;
+
+function hasInlineDetail(row: HcTerminalRow): boolean {
+  return typeof row.status === "object" && row.status !== null && row.records !== undefined;
+}
+
+function mergeHcRowWithDetail(lsRow: HcTerminalRow, detail: HcTerminalRow): HcTerminalRow {
+  const statusApp = typeof detail.status === "object" && detail.status !== null ? (detail.status.app ?? null) : null;
+  return {
+    ...lsRow,
+    ...detail,
+    address: lsRow.address,
+    agent: lsRow.agent ?? detail.agent ?? statusApp,
+    cwd: detail.cwd ?? lsRow.cwd ?? null,
+    title: detail.title ?? lsRow.title ?? null,
+    name: detail.name ?? lsRow.name ?? null,
+    turn: detail.turn ?? lsRow.turn ?? null,
+  };
+}
+
 /**
  * Adapter for herdr-core (`hc` 0.1.x), the runtime used by the Herdr desktop app and Ovis.
- * Uses `hc ls --json`, `hc read`, `hc send`, and `hc events --json` with a periodic fallback poll
+ * Uses `hc ls --json`, `hc get`, `hc read`, `hc send`, and `hc events --json` with a periodic fallback poll
  * so status transitions are never silently missed if `hc events` buffers or omits status changes.
  */
 export class HerdrCoreClient implements AgentRuntime {
   readonly kind = "herdr-core" as const;
   private readonly hcBin: string;
   private readonly pollMs: number;
+  private readonly getMinIntervalMs: number;
+  private readonly getConcurrency: number;
+  private readonly now: () => number;
+  private readonly runHcImpl: HcRunner;
   private readonly tracker = new AgentStateTracker();
   private readonly agents = new Map<string, HerdrAgent>();
+  private readonly detailCache = new Map<string, CachedTerminalDetail>();
   private eventsProc: Bun.Subprocess<"ignore", "pipe", "pipe"> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private syncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -232,9 +345,15 @@ export class HerdrCoreClient implements AgentRuntime {
   private connected = false;
   private listeners: HerdrListeners = {};
 
-  constructor(hcBin: string, pollMs = 3000) {
+  constructor(hcBin: string, pollMsOrOptions: number | HerdrCoreClientOptions = 3000) {
     this.hcBin = hcBin;
-    this.pollMs = pollMs;
+    const opts: HerdrCoreClientOptions =
+      typeof pollMsOrOptions === "number" ? { pollMs: pollMsOrOptions } : pollMsOrOptions;
+    this.pollMs = opts.pollMs ?? 3000;
+    this.getMinIntervalMs = Math.max(0, opts.getMinIntervalMs ?? DEFAULT_HC_GET_MIN_INTERVAL_MS);
+    this.getConcurrency = Math.max(1, Math.floor(opts.getConcurrency ?? DEFAULT_HC_GET_CONCURRENCY));
+    this.now = opts.now ?? Date.now;
+    this.runHcImpl = opts.runHc ?? ((args, timeoutMs) => this.spawnHc(args, timeoutMs));
   }
 
   isConnected(): boolean {
@@ -249,7 +368,11 @@ export class HerdrCoreClient implements AgentRuntime {
     return matchAgent(this.agents, paneOrTarget);
   }
 
-  private async runHc(args: string[], timeoutMs = 8000): Promise<string> {
+  private runHc(args: string[], timeoutMs = 8000): Promise<string> {
+    return this.runHcImpl(args, timeoutMs);
+  }
+
+  private async spawnHc(args: string[], timeoutMs = 8000): Promise<string> {
     const proc = Bun.spawn([this.hcBin, ...args], {
       stdin: "ignore",
       stdout: "pipe",
@@ -267,11 +390,79 @@ export class HerdrCoreClient implements AgentRuntime {
     return stdout;
   }
 
+  private invalidateNonWorkingCache(address: string, now: number): void {
+    const cached = this.detailCache.get(address);
+    if (!cached) return;
+    // Drop stale detail when leaving working, keeping the timestamp inside the rate-limit window.
+    if (now - cached.fetchedAt < this.getMinIntervalMs) {
+      cached.detail = null;
+      cached.turn = null;
+    } else {
+      this.detailCache.delete(address);
+    }
+  }
+
+  private async fetchTerminalDetail(row: HcTerminalRow): Promise<void> {
+    const fetchedAt = this.now();
+    const turn = row.turn ?? null;
+    try {
+      const out = await this.runHc(["get", row.address, "--json"]);
+      const detail = JSON.parse(out) as HcTerminalRow;
+      this.detailCache.set(row.address, { fetchedAt, turn, detail });
+    } catch (err) {
+      this.detailCache.set(row.address, { fetchedAt, turn, detail: null });
+      console.warn(
+        `[whistle:hc] get ${row.address} failed:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  private async enrichWorkingRows(rows: HcTerminalRow[]): Promise<HcTerminalRow[]> {
+    const liveIds = new Set(rows.map((r) => r.address));
+    for (const id of this.detailCache.keys()) {
+      if (!liveIds.has(id)) this.detailCache.delete(id);
+    }
+
+    const now = this.now();
+    const toFetch: HcTerminalRow[] = [];
+
+    for (const row of rows) {
+      if (normalizeHcStatus(row.status) !== "working") {
+        this.invalidateNonWorkingCache(row.address, now);
+        continue;
+      }
+      if (hasInlineDetail(row)) continue;
+      const cached = this.detailCache.get(row.address);
+      if (cached && now - cached.fetchedAt < this.getMinIntervalMs) continue;
+      toFetch.push(row);
+    }
+
+    if (toFetch.length > 0) {
+      let nextIdx = 0;
+      const workers = Array.from({ length: Math.min(this.getConcurrency, toFetch.length) }, async () => {
+        while (nextIdx < toFetch.length) {
+          await this.fetchTerminalDetail(toFetch[nextIdx++]!);
+        }
+      });
+      await Promise.all(workers);
+    }
+
+    return rows.map((row) => {
+      if (normalizeHcStatus(row.status) !== "working" || hasInlineDetail(row)) return row;
+      const cached = this.detailCache.get(row.address);
+      if (!cached?.detail || cached.turn !== (row.turn ?? null)) return row;
+      return mergeHcRowWithDetail(row, cached.detail);
+    });
+  }
+
   async listAgents(): Promise<HerdrAgent[]> {
     const stdout = await this.runHc(["ls", "--json"]);
     const parsed = JSON.parse(stdout) as { terminals?: HcTerminalRow[] };
     const rows = Array.isArray(parsed.terminals) ? parsed.terminals : [];
-    const list = rows.filter((r) => r.state !== "finished").map(mapHcTerminal);
+    const liveRows = rows.filter((r) => r.state !== "finished");
+    const enriched = await this.enrichWorkingRows(liveRows);
+    const list = enriched.map(mapHcTerminal);
     this.agents.clear();
     for (const a of list) this.agents.set(a.pane_id, a);
     return list;
@@ -457,10 +648,11 @@ export class HerdrCoreClient implements AgentRuntime {
       const statusChanged = !prev || prev.status !== agent.agent_status || prev.completionSeq !== agent.completion_seq;
       if (statusChanged) {
         changed = true;
+        const bgTag = agent.background_pending ? ` bg=${agent.background_pending.tasks.length}` : "";
         console.log(
           `[whistle:hc] ${source} ${agent.pane_id} (${agentLabel(agent)}): ` +
             `${prev ? `${prev.status}(turn=${prev.completionSeq ?? "-"})` : "new"} -> ` +
-            `${agent.agent_status}(turn=${agent.completion_seq ?? "-"})` +
+            `${agent.agent_status}(turn=${agent.completion_seq ?? "-"}${bgTag})` +
             `${reason ? ` => READY(${reason})` : ""}`,
         );
       }

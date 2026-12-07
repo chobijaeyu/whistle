@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { cleanTranscript } from "./summarizer.ts";
+import type { GoogleGenAI } from "@google/genai";
+import type { WhistleConfig } from "./config.ts";
+import type { HerdrAgent } from "./herdr.ts";
+import { buildSummaryPrompt, cleanTranscript, formatFallbackSpoken, summarizeAgentOutput } from "./summarizer.ts";
 
 describe("cleanTranscript", () => {
   test("strips ANSI escapes and ASCII box borders", () => {
@@ -36,5 +39,52 @@ describe("cleanTranscript", () => {
     const cleaned = cleanTranscript(raw, 40);
     expect(cleaned.endsWith("LATEST_LINE")).toBe(true);
     expect(cleaned.length).toBeLessThanOrEqual(40);
+  });
+});
+
+describe("background-pending briefing output", () => {
+  const agentWithBg: HerdrAgent = {
+    pane_id: "t4x",
+    terminal_id: "t4x",
+    workspace_id: "default",
+    tab_id: "default",
+    agent: "claude-code",
+    display_agent: "claude-code",
+    name: null,
+    title: "项目Token用量统计",
+    cwd: null,
+    agent_status: "done",
+    completion_seq: 1,
+    focused: false,
+    background_pending: {
+      msg: "1 monitor still running",
+      tasks: ["/tmp/x.log 新增行"],
+      status_ms: 1796635129133,
+    },
+  };
+
+  test("formatFallbackSpoken and buildSummaryPrompt include remaining background task titles", () => {
+    const spoken = formatFallbackSpoken("claude-code (项目Token用量统计)", "done", agentWithBg.background_pending);
+    expect(spoken).toContain("这一轮已答完");
+    expect(spoken).toContain("/tmp/x.log 新增行");
+
+    const prompt = buildSummaryPrompt({ language: "zh-CN" }, agentWithBg, "done", "Done counting tokens.");
+    expect(prompt).toContain("1 monitor still running");
+    expect(prompt).toContain("/tmp/x.log 新增行");
+  });
+
+  test("summarizeAgentOutput preserves backgroundTasks on empty-transcript brief without calling Gemini", async () => {
+    const unusedAi = {} as GoogleGenAI;
+    const config = {
+      language: "zh-CN",
+      summaryModel: "gemini-3-flash-preview",
+      summaryThinking: "MINIMAL",
+    } as WhistleConfig;
+
+    const brief = await summarizeAgentOutput(unusedAi, config, agentWithBg, "done", "");
+    expect(brief.status).toBe("done");
+    expect(brief.backgroundTasks).toEqual(["/tmp/x.log 新增行"]);
+    expect(brief.spoken).toContain("/tmp/x.log 新增行");
+    expect(brief.model).toBe("none");
   });
 });

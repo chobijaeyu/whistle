@@ -209,7 +209,12 @@ function buildSystemInstruction(config: WhistleConfig, agents: HerdrAgent[], pac
     agents.length === 0
       ? "None currently detected."
       : agents
-          .map((a) => `- ${agentLabel(a)} | pane_id=${a.pane_id} | status=${a.agent_status} | cwd=${a.cwd ?? "-"}`)
+          .map((a) => {
+            const bg = a.background_pending?.tasks.length
+              ? ` | bg=[${a.background_pending.tasks.join(", ")}]`
+              : "";
+            return `- ${agentLabel(a)} | pane_id=${a.pane_id} | status=${a.agent_status}${bg} | cwd=${a.cwd ?? "-"}`;
+          })
           .join("\n");
 
   return [
@@ -470,6 +475,9 @@ export class LiveBridge {
             `Agent: ${briefs[0]!.label} (pane_id=${briefs[0]!.paneId})`,
             `Status: ${briefs[0]!.status}`,
             `Summary: ${briefs[0]!.spoken}`,
+            briefs[0]!.backgroundTasks?.length
+              ? `Background still running: ${briefs[0]!.backgroundTasks.join("; ")}`
+              : null,
             briefs[0]!.decision ? `Needs decision: ${briefs[0]!.decision}` : null,
             `Please announce this update to the user concisely right now.`,
           ]
@@ -481,6 +489,9 @@ export class LiveBridge {
               [
                 `${i + 1}. Agent: ${b.label} (pane_id=${b.paneId}) | Status: ${b.status}`,
                 `   Summary: ${b.spoken}`,
+                b.backgroundTasks?.length
+                  ? `   Background still running: ${b.backgroundTasks.join("; ")}`
+                  : null,
                 b.decision ? `   Needs decision: ${b.decision}` : null,
               ].filter((l): l is string => l !== null),
             ),
@@ -598,6 +609,7 @@ export class LiveBridge {
             pane_id: a.pane_id,
             label: agentLabel(a),
             status: a.agent_status,
+            ...(a.background_pending?.tasks.length ? { background_tasks: a.background_pending.tasks } : {}),
             cwd: a.cwd,
           })),
         };

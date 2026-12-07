@@ -1,0 +1,20 @@
+{
+  "address": "t4x",
+  "state": "live",
+  "title": "项目Token用量统计",
+  "turn": 1,
+  "reported": true,
+  "status": {
+    "app": "claude-code",
+    "msg": "1 monitor still running",
+    "state": "working"
+  },
+  "status_ms": 1796635129133,
+  "records": {
+    "b1jgczy5c": {
+      "app": "claude-code",
+      "state": "working",
+      "title": "/tmp/x.log 新增行"
+    }
+  }
+}

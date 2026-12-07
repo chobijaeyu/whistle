@@ -1,0 +1,25 @@
+{
+  "address": "t4n",
+  "state": "live",
+  "title": "128与AVP CSV任务分派",
+  "turn": 814,
+  "reported": true,
+  "status": {
+    "app": "claude-code",
+    "msg": "Saving hc samples and dispatch agy",
+    "state": "working"
+  },
+  "status_ms": 1796602215855,
+  "records": {
+    "b4l307gu0": {
+      "app": "claude-code",
+      "state": "working",
+      "title": "Start whistle dev server in background"
+    },
+    "b6mdhe6ug": {
+      "app": "claude-code",
+      "state": "working",
+      "title": "新活检测（Backlog・GitHub・Chatwork）"
+    }
+  }
+}

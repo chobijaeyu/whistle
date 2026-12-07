@@ -2,6 +2,12 @@ import { createConnection, type Socket } from "node:net";
 
 export type AgentStatus = "idle" | "working" | "blocked" | "done" | "unknown";
 
+export interface BackgroundPendingInfo {
+  msg: string;
+  tasks: string[];
+  status_ms: number | null;
+}
+
 export interface HerdrAgent {
   pane_id: string;
   terminal_id: string;
@@ -15,6 +21,7 @@ export interface HerdrAgent {
   agent_status: AgentStatus;
   completion_seq: number | null;
   focused: boolean;
+  background_pending?: BackgroundPendingInfo | null;
 }
 
 export interface AgentReadyEvent {
