@@ -1157,4 +1157,119 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
 
     hub.removeClient(tab);
   });
+
+  test("H3 (review2): groups by resolved pane+message, allows honest per-clause failure reports, and warns on claim-before-send", async () => {
+    const entries: HistoryEventPayload[] = [];
+    const history: HistoryWriter = { append: (entry) => entries.push(entry) };
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({
+      cooldownSec: 0,
+      pendingBriefs: new PendingBriefQueue(20),
+      createBridge: factory,
+      history,
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    await hub.openLiveForClient(tab);
+
+    // 1. Same pane, two DIFFERENT messages: cmd1 fails, cmd2 succeeds -> claiming both sent MUST warn.
+    created[0]!.emit({ type: "transcript", role: "user", text: "给 t1 发两条指令" });
+    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t1", message: "cmd1" }, status: "running" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t1", message: "cmd1" },
+      status: "error",
+      summary: "hc send exited with code 1",
+      result: { ok: false, target: "t1", reason: "hc send exited with code 1" },
+    });
+    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t1", message: "cmd2" }, status: "running" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t1", message: "cmd2" },
+      status: "done",
+      summary: "sent to api Claude",
+      result: { ok: true, pane_id: "t1", label: "api Claude", sent: "cmd2" },
+    });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "两条都已发送。" });
+    created[0]!.emit({ type: "turn_complete" });
+    expect(entries.filter((e) => e.type === "warning").length).toBe(1);
+
+    // 2. Retrying the SAME message by pane_id after failing by name resolves the failure -> 0 new warnings.
+    created[0]!.emit({ type: "transcript", role: "user", text: "给 daily-work Claude 跑 lint" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "daily-work Claude", message: "run lint" },
+      status: "running",
+    });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "daily-work Claude", message: "run lint" },
+      status: "error",
+      summary: "temporary error",
+      result: { ok: false, target: "daily-work Claude", reason: "temporary error" },
+    });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t4n", message: "run lint" },
+      status: "running",
+    });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t4n", message: "run lint" },
+      status: "done",
+      summary: "sent to daily-work Claude",
+      result: { ok: true, pane_id: "t4n", label: "daily-work Claude", sent: "run lint" },
+    });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "已经发给 daily-work Claude 了。" });
+    created[0]!.emit({ type: "turn_complete" });
+    expect(entries.filter((e) => e.type === "warning").length).toBe(1);
+
+    // 3. Honest per-clause failure report ('A 已发送，B 找不到') -> 0 new warnings.
+    created[0]!.emit({ type: "transcript", role: "user", text: "给 A 和 B 发测试" });
+    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "A", message: "test" }, status: "running" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "A", message: "test" },
+      status: "done",
+      summary: "sent to A",
+      result: { ok: true, pane_id: "t1", label: "A", sent: "test" },
+    });
+    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "B", message: "test" }, status: "running" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "B", message: "test" },
+      status: "error",
+      summary: "target not found: B",
+      result: { ok: false, reason: "not_found" },
+    });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "A 已发送，B 找不到。" });
+    created[0]!.emit({ type: "turn_complete" });
+    expect(entries.filter((e) => e.type === "warning").length).toBe(1);
+
+    // 4. Premature completion claim BEFORE send_to_agent succeeds -> MUST warn.
+    created[0]!.emit({ type: "transcript", role: "user", text: "发给 t1" });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "指令已发送。" });
+    created[0]!.emit({ type: "tool_call", name: "send_to_agent", args: { target: "t1", message: "run" }, status: "running" });
+    created[0]!.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t1", message: "run" },
+      status: "done",
+      summary: "sent to t1",
+      result: { ok: true, pane_id: "t1", label: "api Claude", sent: "run" },
+    });
+    created[0]!.emit({ type: "turn_complete" });
+    expect(entries.filter((e) => e.type === "warning").length).toBe(2);
+
+    hub.removeClient(tab);
+  });
 });

@@ -173,15 +173,69 @@ export interface ActionClaimMatch {
   phrase: string;
 }
 
+const CLAUSE_SPLIT_RE = /[，,。！？!?;；\n]+/;
+
+const FAILURE_REPORT_RE =
+  /(?:找不到|没找到|未找到|不存在|失败|没有发|没发|还没发|未发送|无法发送|发不出去|没有执行|没执行|未执行|有歧义|同名|选哪|\b(?:not found|failed|couldn't|could not|didn't|did not|unable to|ambiguous)\b)/i;
+
+function splitClauses(text: string): string[] {
+  return text
+    .split(CLAUSE_SPLIT_RE)
+    .map((c) => c.trim())
+    .filter((c) => c.length > 0);
+}
+
 export function detectActionClaim(text: string): ActionClaimMatch | null {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  if (NEGATED_ACTION_RE.test(trimmed)) return null;
-  const completed = ACTION_COMPLETION_CLAIM_RE.exec(trimmed);
-  if (completed) return { kind: "completed", phrase: completed[0] };
-  const promised = ACTION_PROMISE_CLAIM_RE.exec(trimmed);
-  if (promised) return { kind: "promised", phrase: promised[0] };
-  return null;
+  const clauses = splitClauses(text);
+  if (clauses.length === 0) return null;
+  let promisedMatch: ActionClaimMatch | null = null;
+  for (const clause of clauses) {
+    if (NEGATED_ACTION_RE.test(clause)) continue;
+    const completed = ACTION_COMPLETION_CLAIM_RE.exec(clause);
+    if (completed) return { kind: "completed", phrase: completed[0] };
+    if (!promisedMatch) {
+      const promised = ACTION_PROMISE_CLAIM_RE.exec(clause);
+      if (promised) promisedMatch = { kind: "promised", phrase: promised[0] };
+    }
+  }
+  return promisedMatch;
+}
+
+function attemptOutcomeKey(attempt: TurnSendAttempt): string {
+  const targetKey = (attempt.paneId || attempt.target || "__unknown__").trim().toLowerCase();
+  const msgKey = (attempt.message || "").trim().toLowerCase();
+  return `${targetKey}::${msgKey}`;
+}
+
+function matchesResolvedSend(failed: TurnSendAttempt, succeeded: TurnSendAttempt): boolean {
+  const failMsg = (failed.message || "").trim().toLowerCase();
+  const okMsg = (succeeded.message || "").trim().toLowerCase();
+  if (failMsg !== okMsg) return false;
+  const failTarget = (failed.paneId || failed.target || "").trim().toLowerCase();
+  if (!failTarget) return false;
+  const okPane = (succeeded.paneId || "").trim().toLowerCase();
+  const okTarget = (succeeded.target || "").trim().toLowerCase();
+  const okLabel = (succeeded.label || "").trim().toLowerCase();
+  return failTarget === okPane || failTarget === okTarget || (okLabel.length > 0 && (failTarget === okLabel || okLabel.includes(failTarget)));
+}
+
+function isFailureHonestlyReported(assistantText: string, failed: TurnSendAttempt): boolean {
+  const names = [failed.target, failed.paneId, failed.label]
+    .map((s) => s?.trim().toLowerCase())
+    .filter((s): s is string => Boolean(s));
+  if (names.length === 0) return false;
+  const clauses = splitClauses(assistantText);
+  let reportedFailure = false;
+  for (const clause of clauses) {
+    const lower = clause.toLowerCase();
+    if (!names.some((n) => lower.includes(n))) continue;
+    if (FAILURE_REPORT_RE.test(clause)) {
+      reportedFailure = true;
+    } else if (!NEGATED_ACTION_RE.test(clause) && ACTION_COMPLETION_CLAIM_RE.test(clause)) {
+      return false;
+    }
+  }
+  return reportedFailure;
 }
 
 export function detectActionCompletionClaim(text: string): string | null {
@@ -213,6 +267,7 @@ export interface ClientSocketData {
   turnAssistantTranscript: string;
   turnSendToAgentAttempts: TurnSendAttempt[];
   turnSendOutcomes: Map<string, TurnSendAttempt>;
+  turnPrematureClaimPhrase: string | null;
   pendingUnconfirmedSends: TurnSendAttempt[];
 }
 
@@ -246,6 +301,7 @@ export function createClientSocketData(pace: SpeechPace, lastActiveSeq = 0): Cli
     turnAssistantTranscript: "",
     turnSendToAgentAttempts: [],
     turnSendOutcomes: new Map(),
+    turnPrematureClaimPhrase: null,
     pendingUnconfirmedSends: [],
   };
 }
@@ -466,6 +522,7 @@ export class VoiceCoordinator {
     ws.data.turnAssistantTranscript = "";
     ws.data.turnSendToAgentAttempts = [];
     ws.data.turnSendOutcomes.clear();
+    ws.data.turnPrematureClaimPhrase = null;
   }
 
   private prunePendingUnconfirmedSends(ws: VoiceClient): void {
@@ -477,12 +534,34 @@ export class VoiceCoordinator {
     const assistantText = ws.data.turnAssistantTranscript.trim();
     const attempts = [...ws.data.turnSendToAgentAttempts];
     const outcomes = [...ws.data.turnSendOutcomes.values()];
+    const prematurePhrase = ws.data.turnPrematureClaimPhrase;
     this.resetTurnActionTracking(ws);
     this.prunePendingUnconfirmedSends(ws);
 
     const failedOutcomes = outcomes.filter((a) => !a.ok);
     const succeededOutcomes = outcomes.filter((a) => a.ok);
     const claim = assistantText ? detectActionClaim(assistantText) : null;
+
+    if (prematurePhrase && succeededOutcomes.length > 0 && failedOutcomes.length === 0) {
+      const message = `模型在 send_to_agent 成功返回前就声称已发送（"${prematurePhrase}"），请核实指令执行顺序。`;
+      this.history?.append({
+        type: "warning",
+        kind: "unverified_send_claim",
+        message,
+        details: {
+          claimKind: "premature",
+          matchedPhrase: prematurePhrase,
+          assistantText,
+          sendAttempts: attempts,
+        },
+      });
+      this.send(ws, {
+        type: "warning",
+        kind: "unverified_send_claim",
+        message,
+      });
+      return;
+    }
 
     if (!claim) {
       if (failedOutcomes.length === 0 && succeededOutcomes.length > 0) {
@@ -491,7 +570,8 @@ export class VoiceCoordinator {
       return;
     }
 
-    if (failedOutcomes.length === 0) {
+    const unacknowledgedFailures = failedOutcomes.filter((f) => !isFailureHonestlyReported(assistantText, f));
+    if (unacknowledgedFailures.length === 0) {
       if (succeededOutcomes.length > 0) {
         return;
       }
@@ -501,15 +581,15 @@ export class VoiceCoordinator {
       }
     }
 
-    const failedSummary = failedOutcomes
+    const failedSummary = unacknowledgedFailures
       .map((f) => `${f.target ?? f.paneId ?? "未知目标"}（${f.reason ?? "未知原因"}）`)
       .join("、");
     const message =
       claim.kind === "promised"
-        ? failedOutcomes.length > 0
+        ? unacknowledgedFailures.length > 0
           ? `模型许诺要发送指令但未成功执行，本轮有 send_to_agent 调用失败：${failedSummary}，相关指令并未送达。`
           : `模型许诺要发送指令但未实际执行，本轮没有调用 send_to_agent，指令并未发出。`
-        : failedOutcomes.length > 0
+        : unacknowledgedFailures.length > 0
           ? `模型声称已发送，但本轮有 send_to_agent 调用失败：${failedSummary}，相关指令并未送达。`
           : `模型声称已发送，但本轮没有成功的 send_to_agent 调用，指令可能并未送达。`;
 
@@ -893,8 +973,14 @@ export class VoiceCoordinator {
             timestamp: this.now(),
           };
           ws.data.turnSendToAgentAttempts.push(attempt);
-          const key = (target || paneId || "__unknown__").toLowerCase();
-          ws.data.turnSendOutcomes.set(key, attempt);
+          if (ok) {
+            for (const [existingKey, existing] of ws.data.turnSendOutcomes.entries()) {
+              if (!existing.ok && matchesResolvedSend(existing, attempt)) {
+                ws.data.turnSendOutcomes.delete(existingKey);
+              }
+            }
+          }
+          ws.data.turnSendOutcomes.set(attemptOutcomeKey(attempt), attempt);
         }
         this.history?.append({
           type: "tool_call",
@@ -950,6 +1036,18 @@ export class VoiceCoordinator {
         this.flushTranscripts(ws, "user");
         ws.data.pendingAssistantTranscript += event.text;
         ws.data.turnAssistantTranscript += event.text;
+        if (!ws.data.turnPrematureClaimPhrase) {
+          this.prunePendingUnconfirmedSends(ws);
+          const hasSuccessSoFar =
+            ws.data.pendingUnconfirmedSends.length > 0 ||
+            [...ws.data.turnSendOutcomes.values()].some((a) => a.ok);
+          if (!hasSuccessSoFar) {
+            const c = detectActionClaim(ws.data.turnAssistantTranscript);
+            if (c && c.kind === "completed") {
+              ws.data.turnPrematureClaimPhrase = c.phrase;
+            }
+          }
+        }
       }
     } else if (event.type === "live_closed") {
       this.flushTranscripts(ws);
