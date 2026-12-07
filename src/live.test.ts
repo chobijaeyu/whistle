@@ -451,6 +451,7 @@ describe("LiveBridge session ownership and lifecycle", () => {
     expect(prompt).toContain("after the user answers");
     expect(prompt).toContain("agrees with or replies to an agent's proposal");
     expect(prompt).toContain("NEVER substitute promise phrases");
+    expect(prompt).toContain("NEVER push the action back to the user");
 
     const { ai, connectCalls } = createMockGenAI();
     const bridge = new LiveBridge(ai, config, makeStubRuntime(), () => {});

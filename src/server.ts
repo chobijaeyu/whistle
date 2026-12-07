@@ -175,7 +175,7 @@ const ACTION_COMPLETION_CLAIM_RE =
   /(?:已发送|已经发送|已经发给|已发给|发给了|发过去了|已经发过去了|发出去了|发给[^，。！？\n]{1,16}了|已经发了|(?<![开触引爆挥颁转研])发了|让[它他]去?执行了|让[它他]去做了|叫[它他]去?(?:做|执行)了|已执行|已经执行|已转达|已经转达|已下发|已经下发|\b(?:sent|dispatched|forwarded)\b)/i;
 
 const ACTION_PROMISE_CLAIM_RE =
-  /(?:(?:我)?这就(?:去|让|发|转达|通知|告诉|叫)|马上(?:去|让|发|转达|通知|告诉|叫)|立刻(?:去|让|发|转达|叫)|我现在就(?:去|让|发|转达|叫)|我去(?:让|发|告诉|通知|叫)[它他]|\b(?:i(?:'ll| will)|let me)\s+(?:send|dispatch|forward|tell|ask|have)\b)/i;
+  /(?:(?:(?:我)?(?:现在)?这就|马上|立刻|我去)(?:(?:去)?(?:让|叫|发|转达|转给|通知|告诉|派|安排)|把[^，。！？\n]{1,24}(?:发|转|传|告诉|通知|同步|提交|交))|\b(?:i(?:'ll| will)|let me)\s+(?:send|dispatch|forward|relay|pass|tell|ask|have)\b)/i;
 
 export interface ActionClaimMatch {
   kind: "completed" | "promised";

@@ -1332,4 +1332,39 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
 
     hub.removeClient(tab);
   });
+
+  test("B1 (review2): catches '我这就把指令转给它' while NOT false-warning on query promises like '我这就去看一下进度'", async () => {
+    const entries: HistoryEventPayload[] = [];
+    const history: HistoryWriter = { append: (entry) => entries.push(entry) };
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({
+      cooldownSec: 0,
+      pendingBriefs: new PendingBriefQueue(20),
+      createBridge: factory,
+      history,
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    await hub.openLiveForClient(tab);
+
+    // 1. Delegation promise with '把...转给' MUST warn.
+    created[0]!.emit({ type: "transcript", role: "user", text: "去修一下" });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "我这就把指令转给它。" });
+    created[0]!.emit({ type: "turn_complete" });
+    expect(entries.filter((e) => e.type === "warning").length).toBe(1);
+
+    // 2. Read/query promise ('我这就去看一下进度') and sleep ('好的，这就休息') MUST NOT warn.
+    created[0]!.emit({ type: "transcript", role: "user", text: "看看进度" });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "我这就去看一下进度。" });
+    created[0]!.emit({ type: "turn_complete" });
+
+    created[0]!.emit({ type: "transcript", role: "user", text: "好了，退一下吧" });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "好的，这就休息。" });
+    created[0]!.emit({ type: "turn_complete" });
+
+    expect(entries.filter((e) => e.type === "warning").length).toBe(1);
+
+    hub.removeClient(tab);
+  });
 });
