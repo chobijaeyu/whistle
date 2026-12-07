@@ -323,4 +323,65 @@ describe("LiveBridge session ownership and lifecycle", () => {
     expect(payload).toContain("monitor A");
     bridge.close();
   });
+
+  test("emits tool_call events with result payloads on both success and error", async () => {
+    const { ai, handles } = createMockGenAI();
+    const events: LiveOutboundEvent[] = [];
+    const runtime: AgentRuntime = {
+      ...makeStubRuntime(),
+      promptAgent: async (target, text) => ({
+        pane_id: target,
+        terminal_id: target,
+        workspace_id: "default",
+        tab_id: "default",
+        agent: "claude-code",
+        display_agent: "claude-code",
+        name: null,
+        title: null,
+        cwd: "/Users/yu/dev/whistle",
+        agent_status: "working",
+        completion_seq: 2,
+        focused: false,
+      }),
+    };
+
+    const bridge = new LiveBridge(ai, makeTestConfig(), runtime, (e) => events.push(e));
+    await bridge.connect();
+
+    handles[0]!.callbacks.onmessage?.({
+      toolCall: {
+        functionCalls: [
+          { id: "call-1", name: "send_to_agent", args: { target: "t1", message: "run bun test" } },
+          { id: "call-2", name: "send_to_agent", args: { target: "t1", message: "" } },
+        ],
+      },
+    } as unknown as LiveServerMessage);
+    await Bun.sleep(10);
+
+    const doneEvent = events.find((e) => e.type === "tool_call" && e.status === "done");
+    expect(doneEvent).toEqual({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t1", message: "run bun test" },
+      status: "done",
+      summary: "sent to whistle Claude",
+      result: {
+        ok: true,
+        pane_id: "t1",
+        label: "whistle Claude",
+        sent: "run bun test",
+      },
+    });
+
+    const errEvent = events.find((e) => e.type === "tool_call" && e.status === "error");
+    expect(errEvent).toEqual({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t1", message: "" },
+      status: "error",
+      summary: "target and message are required",
+      result: { error: "target and message are required" },
+    });
+    bridge.close();
+  });
 });

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { MediaModality } from "@google/genai";
+import type { HistoryEventPayload } from "./history.ts";
 import type { LiveBridgeOptions, LiveOutboundEvent } from "./live.ts";
 import {
   BriefGate,
@@ -624,5 +625,104 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
     expect(afterClose.totalTokens).toBe(beforeClose.totalTokens);
     expect(afterClose.totalTokens).toBe(1500);
     expect(afterClose.estimatedCostUsd).toBeCloseTo(beforeClose.estimatedCostUsd, 8);
+  });
+
+  test("logs aggregated transcripts, briefs, spoken broadcasts, and tool results to history without audio", async () => {
+    const queue = new PendingBriefQueue(10);
+    const { factory, created } = createControllableBridgeFactory();
+    const entries: HistoryEventPayload[] = [];
+    const hub = new VoiceCoordinator({
+      cooldownSec: 25,
+      pendingBriefs: queue,
+      createBridge: factory,
+      synthesizeSpeech: async () => ({ data: "BASE64_AUDIO_BYTES", mimeType: "audio/pcm;rate=24000" }),
+      history: { append: (e) => entries.push(e) },
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    tab.data.armed = true;
+    tab.data.voiceMode = "standby";
+
+    // 1. Standby brief -> logs brief + brief_spoken (tts), no audio bytes.
+    const b1 = makeBrief("t1", "whistle Claude 测试通过了", { label: "whistle Claude" });
+    hub.deliverBrief(b1);
+    await Bun.sleep(10);
+
+    // 2. Open Live -> stream audio (ignored by history), incremental transcripts, tool call, text input.
+    await hub.openLiveForClient(tab);
+    const rec = created[0]!;
+
+    hub.handleAudio(tab, "USER_PCM_BYTES", true);
+    rec.emit({ type: "audio", data: "MODEL_PCM_BYTES", mimeType: "audio/pcm;rate=24000" });
+
+    rec.emit({ type: "transcript", role: "user", text: "帮我" });
+    rec.emit({ type: "transcript", role: "user", text: "让它跑一下 lint" });
+    rec.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t1", message: "run lint" },
+      status: "running",
+    });
+    rec.emit({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t1", message: "run lint" },
+      status: "done",
+      summary: "sent to whistle Claude",
+      result: { ok: true, pane_id: "t1" },
+    });
+    rec.emit({ type: "transcript", role: "assistant", text: "好的，" });
+    rec.emit({ type: "transcript", role: "assistant", text: "已发给 whistle Claude。" });
+    rec.emit({ type: "turn_complete" });
+
+    hub.handleText(tab, "谢谢");
+
+    const serialized = JSON.stringify(entries);
+    expect(serialized).not.toContain("BASE64_AUDIO_BYTES");
+    expect(serialized).not.toContain("USER_PCM_BYTES");
+    expect(serialized).not.toContain("MODEL_PCM_BYTES");
+
+    expect(entries.map((e) => e.type)).toEqual([
+      "brief",
+      "brief_spoken",
+      "user_transcript",
+      "tool_call",
+      "assistant_transcript",
+      "user_transcript",
+    ]);
+    expect(entries[1]).toEqual({
+      type: "brief_spoken",
+      speakId: 1,
+      mode: "tts",
+      paneIds: ["t1"],
+      labels: ["whistle Claude"],
+      spokenText: "whistle Claude 测试通过了",
+      ttsEngine: "gemini",
+    });
+    expect(entries[2]).toEqual({
+      type: "user_transcript",
+      text: "帮我让它跑一下 lint",
+      source: "voice",
+    });
+    expect(entries[3]).toEqual({
+      type: "tool_call",
+      name: "send_to_agent",
+      args: { target: "t1", message: "run lint" },
+      status: "done",
+      summary: "sent to whistle Claude",
+      result: { ok: true, pane_id: "t1" },
+    });
+    expect(entries[4]).toEqual({
+      type: "assistant_transcript",
+      text: "好的，已发给 whistle Claude。",
+    });
+    expect(entries[5]).toEqual({
+      type: "user_transcript",
+      text: "谢谢",
+      source: "text",
+    });
+
+    hub.removeClient(tab);
   });
 });

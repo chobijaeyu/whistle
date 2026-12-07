@@ -141,7 +141,14 @@ export type LiveOutboundEvent =
   | { type: "interrupted" }
   | { type: "turn_complete"; interactionStatus?: string }
   | { type: "transcript"; role: "user" | "assistant"; text: string }
-  | { type: "tool_call"; name: string; args: Record<string, unknown>; status: "running" | "done" | "error"; summary?: string }
+  | {
+      type: "tool_call";
+      name: string;
+      args: Record<string, unknown>;
+      status: "running" | "done" | "error";
+      summary?: string;
+      result?: Record<string, unknown>;
+    }
   | { type: "usage"; usage: UsageSnapshot }
   | { type: "sleep_requested"; reason?: string }
   | { type: "error"; message: string }
@@ -661,7 +668,7 @@ export class LiveBridge {
         result = { ok: true, mode: "standby" };
         summary = reason ? `standby (${reason})` : "entering standby";
         if (epoch !== this.sessionEpoch || this.closed) return;
-        this.emit({ type: "tool_call", name, args, status: "done", summary });
+        this.emit({ type: "tool_call", name, args, status: "done", summary, result });
         if (this.session) {
           this.session.sendToolResponse({
             functionResponses: [{ id, name, response: result }],
@@ -674,12 +681,12 @@ export class LiveBridge {
       }
 
       if (epoch !== this.sessionEpoch || this.closed) return;
-      this.emit({ type: "tool_call", name, args, status: "done", summary });
+      this.emit({ type: "tool_call", name, args, status: "done", summary, result });
     } catch (err) {
       if (epoch !== this.sessionEpoch || this.closed) return;
       const msg = err instanceof Error ? err.message : String(err);
       result = { error: msg };
-      this.emit({ type: "tool_call", name, args, status: "error", summary: msg });
+      this.emit({ type: "tool_call", name, args, status: "error", summary: msg, result });
     }
 
     if (epoch === this.sessionEpoch && this.session && !this.closed) {

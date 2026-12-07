@@ -4,6 +4,7 @@ import type { ServerWebSocket } from "bun";
 import { parseSpeechPace, type SpeechPace, type WhistleConfig } from "./config.ts";
 import type { HerdrAgent } from "./herdr.ts";
 import { createRuntime } from "./herdr-core.ts";
+import { JsonlHistoryLogger, type HistoryWriter } from "./history.ts";
 import {
   LiveBridge,
   UsageTracker,
@@ -147,6 +148,8 @@ export interface ClientSocketData {
   speakingBrief: boolean;
   activeSpeakId: number;
   speakTimeoutTimer: ReturnType<typeof setTimeout> | null;
+  pendingUserTranscript: string;
+  pendingAssistantTranscript: string;
 }
 
 export interface VoiceClient {
@@ -174,6 +177,8 @@ export function createClientSocketData(pace: SpeechPace, lastActiveSeq = 0): Cli
     speakingBrief: false,
     activeSpeakId: 0,
     speakTimeoutTimer: null,
+    pendingUserTranscript: "",
+    pendingAssistantTranscript: "",
   };
 }
 
@@ -339,6 +344,7 @@ export interface VoiceCoordinatorOptions {
   createBridge: BridgeFactory | null;
   synthesizeSpeech?: TtsSynthesizer | null;
   mergeBriefs?: BriefMerger | null;
+  history?: HistoryWriter | null;
   briefSpeakTimeoutMs?: number;
   now?: () => number;
   sleepTimeoutMs?: number;
@@ -356,6 +362,7 @@ export class VoiceCoordinator {
   private readonly createBridge: BridgeFactory | null;
   private readonly synthesizeSpeech: TtsSynthesizer | null;
   private readonly mergeBriefs: BriefMerger | null;
+  private readonly history: HistoryWriter | null;
   private readonly briefSpeakTimeoutMs: number;
   private readonly now: () => number;
   private readonly sleepTimeoutMs: number;
@@ -369,6 +376,7 @@ export class VoiceCoordinator {
     this.createBridge = options.createBridge;
     this.synthesizeSpeech = options.synthesizeSpeech ?? null;
     this.mergeBriefs = options.mergeBriefs ?? null;
+    this.history = options.history ?? null;
     this.briefSpeakTimeoutMs = options.briefSpeakTimeoutMs ?? DEFAULT_BRIEF_SPEAK_TIMEOUT_MS;
     this.now = options.now ?? Date.now;
     this.sleepTimeoutMs = options.sleepTimeoutMs ?? 3500;
@@ -385,6 +393,7 @@ export class VoiceCoordinator {
   }
 
   removeClient(ws: VoiceClient): void {
+    this.flushTranscripts(ws);
     this.clearTimers(ws);
     ws.data.liveGen += 1;
     ws.data.connecting = false;
@@ -465,6 +474,7 @@ export class VoiceCoordinator {
   }
 
   enterStandby(ws: VoiceClient, reason?: string): void {
+    this.flushTranscripts(ws);
     this.clearTimers(ws);
     ws.data.activeToolCount = 0;
     ws.data.connecting = false;
@@ -498,6 +508,23 @@ export class VoiceCoordinator {
       console.log("[whistle] cooldown expired -> entering zero-cost standby");
       this.enterStandby(ws, "cooldown_expired");
     }, cooldownMs);
+  }
+
+  private flushTranscripts(ws: VoiceClient, role?: "user" | "assistant"): void {
+    if (!role || role === "user") {
+      const userText = ws.data.pendingUserTranscript.trim();
+      ws.data.pendingUserTranscript = "";
+      if (userText) {
+        this.history?.append({ type: "user_transcript", text: userText, source: "voice" });
+      }
+    }
+    if (!role || role === "assistant") {
+      const assistantText = ws.data.pendingAssistantTranscript.trim();
+      ws.data.pendingAssistantTranscript = "";
+      if (assistantText) {
+        this.history?.append({ type: "assistant_transcript", text: assistantText });
+      }
+    }
   }
 
   private recordRecentSpokenBrief(ws: VoiceClient, brief: AgentBrief): void {
@@ -596,6 +623,16 @@ export class VoiceCoordinator {
       return false;
     }
 
+    this.history?.append({
+      type: "brief_spoken",
+      speakId,
+      mode: "tts",
+      paneIds: sorted.map((b) => b.paneId),
+      labels: sorted.map((b) => b.label),
+      spokenText,
+      ttsEngine: audio ? "gemini" : "browser_fallback",
+    });
+
     this.send(ws, {
       type: "speak_brief",
       speakId,
@@ -654,7 +691,15 @@ export class VoiceCoordinator {
     if (fresh.length === 0) return;
     try {
       const sent = bridge.announceBriefs(fresh);
-      if (!sent) {
+      if (sent) {
+        this.history?.append({
+          type: "brief_spoken",
+          mode: "live",
+          paneIds: fresh.map((b) => b.paneId),
+          labels: fresh.map((b) => b.label),
+          spokenText: fresh.map((b) => b.spoken).join(" "),
+        });
+      } else {
         this.pendingBriefs.requeueIfAbsent(fresh);
         this.broadcastPendingCount();
       }
@@ -671,12 +716,21 @@ export class VoiceCoordinator {
 
     if (event.type === "tool_call") {
       if (event.status === "running") {
+        this.flushTranscripts(ws);
         ws.data.activeToolCount += 1;
         if (event.name !== "sleep_companion") {
           this.cancelIdleTimers(ws);
         }
       } else {
         ws.data.activeToolCount = Math.max(0, ws.data.activeToolCount - 1);
+        this.history?.append({
+          type: "tool_call",
+          name: event.name,
+          args: event.args,
+          status: event.status,
+          summary: event.summary,
+          result: event.result,
+        });
       }
     } else if (event.type === "sleep_requested") {
       ws.data.sleepPending = true;
@@ -690,20 +744,34 @@ export class VoiceCoordinator {
     } else if (event.type === "turn_complete") {
       if (event.interactionStatus === "IN_PROGRESS") {
         // Model is still performing background reasoning; keep session active.
-      } else if (ws.data.sleepPending) {
-        // Brief grace period so final audio chunks finish playing on the client.
-        if (ws.data.sleepTimer) clearTimeout(ws.data.sleepTimer);
-        ws.data.sleepTimer = setTimeout(() => {
-          if (ws.data.liveGen === gen && ws.data.sleepPending) {
-            this.enterStandby(ws, "sleep_tool");
-          }
-        }, this.sleepGraceMs);
       } else {
-        this.startCooldown(ws);
+        this.flushTranscripts(ws);
+        if (ws.data.sleepPending) {
+          // Brief grace period so final audio chunks finish playing on the client.
+          if (ws.data.sleepTimer) clearTimeout(ws.data.sleepTimer);
+          ws.data.sleepTimer = setTimeout(() => {
+            if (ws.data.liveGen === gen && ws.data.sleepPending) {
+              this.enterStandby(ws, "sleep_tool");
+            }
+          }, this.sleepGraceMs);
+        } else {
+          this.startCooldown(ws);
+        }
       }
-    } else if (event.type === "interrupted" || (event.type === "transcript" && event.role === "user")) {
+    } else if (event.type === "interrupted") {
+      this.flushTranscripts(ws);
       this.cancelIdleTimers(ws);
+    } else if (event.type === "transcript") {
+      if (event.role === "user") {
+        this.flushTranscripts(ws, "assistant");
+        ws.data.pendingUserTranscript += event.text;
+        this.cancelIdleTimers(ws);
+      } else {
+        this.flushTranscripts(ws, "user");
+        ws.data.pendingAssistantTranscript += event.text;
+      }
     } else if (event.type === "live_closed") {
+      this.flushTranscripts(ws);
       this.clearTimers(ws);
       ws.data.bridge = null;
       ws.data.connecting = false;
@@ -798,6 +866,18 @@ export class VoiceCoordinator {
 
   deliverBrief(brief: AgentBrief): void {
     this.broadcast({ type: "brief", brief });
+    this.history?.append({
+      type: "brief",
+      paneId: brief.paneId,
+      label: brief.label,
+      status: brief.status,
+      headline: brief.headline,
+      spoken: brief.spoken,
+      decision: brief.decision,
+      ...(brief.backgroundTasks?.length ? { backgroundTasks: brief.backgroundTasks } : {}),
+      model: brief.model,
+      briefTimestamp: brief.timestamp,
+    });
 
     if (isBriefTooOldToSpeak(brief, this.now())) {
       console.log(`[whistle] brief for ${brief.paneId} is older than 2h — displayed only, not spoken`);
@@ -809,7 +889,16 @@ export class VoiceCoordinator {
       this.cancelIdleTimers(target.client);
       try {
         const sent = target.client.data.bridge!.announceBrief(brief);
-        if (sent) return;
+        if (sent) {
+          this.history?.append({
+            type: "brief_spoken",
+            mode: "live",
+            paneIds: [brief.paneId],
+            labels: [brief.label],
+            spokenText: brief.spoken,
+          });
+          return;
+        }
       } catch {
         // Fall through to queue if send fails on closing socket.
       }
@@ -854,6 +943,11 @@ export class VoiceCoordinator {
   handleText(ws: VoiceClient, text: string): void {
     this.touch(ws);
     this.cancelIdleTimers(ws);
+    const trimmed = text.trim();
+    if (trimmed) {
+      this.flushTranscripts(ws);
+      this.history?.append({ type: "user_transcript", text: trimmed, source: "text" });
+    }
     ws.data.bridge?.sendText(text);
   }
 
@@ -876,12 +970,19 @@ export function startServer(config: WhistleConfig) {
   const herdr = createRuntime(config);
   const briefGate = new BriefGate(3000);
   const pendingBriefs = new PendingBriefQueue(20);
+  const history = config.historyDir
+    ? new JsonlHistoryLogger({
+        dir: config.historyDir,
+        redactValues: config.geminiApiKey ? [config.geminiApiKey] : [],
+      })
+    : null;
   const hub = new VoiceCoordinator({
     cooldownSec: config.cooldownSec,
     pendingBriefs,
     createBridge: ai ? (emit, options) => new LiveBridge(ai, config, herdr, emit, options) : null,
     synthesizeSpeech: ai ? (text) => synthesizeBriefSpeech(ai, config, text) : null,
     mergeBriefs: ai ? (briefs) => mergeBriefsForSpeech(ai, config, briefs) : null,
+    history,
   });
   let lastHerdrError: string | undefined;
 
