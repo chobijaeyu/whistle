@@ -1182,6 +1182,8 @@
     const RMS_THRESHOLD = 0.012;
     const GATE_HANG_MS = 900;
     const LOCAL_WAKE_CONSECUTIVE_FRAMES = 2;
+    const PRE_ROLL_MAX_FRAMES = 5; // ~0.5s at 100ms/frame (1600 samples @ 16kHz)
+    const CONNECTING_AUDIO_MAX_FRAMES = 100;
 
     const $ = (id) => document.getElementById(id);
     const el = {
@@ -1280,6 +1282,8 @@
     let briefAudioSource = null;
     let deferredListenSpeakId = null;
     let deferredListenWindowMs = 5000;
+    let preRollFrames = [];
+    let connectingAudioBuffer = [];
 
     let lastAssistantBody = null;
     let lastUserBody = null;
@@ -1825,7 +1829,10 @@
       briefListenLoudFrames = 0;
       state.briefListening = false;
       state.briefListenDeadlinePerf = null;
-      if (closeMic) stopMic();
+      if (closeMic) {
+        preRollFrames = [];
+        stopMic();
+      }
     }
 
     function speakWithSpeechSynthesis(text, token, onDone) {
@@ -1930,6 +1937,8 @@
 
     function promoteListenToLive(trigger = "voice_followup") {
       if (state.callPhase !== "standby") return;
+      connectingAudioBuffer = preRollFrames.slice();
+      preRollFrames = [];
       stopBriefTts();
       stopBriefListen(false);
       callAttemptId += 1;
@@ -2040,6 +2049,8 @@
         state.userLevel = state.muted ? 0 : state.userLevel * 0.45 + normalized * 0.55;
 
         if (state.briefListening && state.callPhase === "standby") {
+          preRollFrames.push({ data: arrayBufferToBase64(pcm), speech: rms >= RMS_THRESHOLD });
+          if (preRollFrames.length > PRE_ROLL_MAX_FRAMES) preRollFrames.shift();
           if (rms >= RMS_THRESHOLD) {
             briefListenLoudFrames += 1;
             if (briefListenLoudFrames >= LOCAL_WAKE_CONSECUTIVE_FRAMES || rms >= RMS_THRESHOLD * 2) {
@@ -2047,6 +2058,14 @@
             }
           } else {
             briefListenLoudFrames = 0;
+          }
+          return;
+        }
+
+        if (state.callPhase === "connecting") {
+          if (!state.muted) {
+            connectingAudioBuffer.push({ data: arrayBufferToBase64(pcm), speech: rms >= RMS_THRESHOLD });
+            if (connectingAudioBuffer.length > CONNECTING_AUDIO_MAX_FRAMES) connectingAudioBuffer.shift();
           }
           return;
         }
@@ -2222,6 +2241,8 @@
 
     function enterStandbyLocally(notifyServer = true, reason = undefined) {
       callAttemptId += 1;
+      preRollFrames = [];
+      connectingAudioBuffer = [];
       stopBriefTts();
       stopBriefListen(false);
       stopCooldownTicker();
@@ -2241,6 +2262,8 @@
 
     function disarmLocally(notifyServer = true) {
       callAttemptId += 1;
+      preRollFrames = [];
+      connectingAudioBuffer = [];
       stopBriefTts();
       stopBriefListen(false);
       stopCooldownTicker();
@@ -2379,6 +2402,21 @@
         } else if (msg.type === "live_ready") {
           if (state.callPhase !== "connecting" && state.callPhase !== "live") return;
           state.callPhase = "live";
+          if (connectingAudioBuffer.length > 0 && !state.muted) {
+            const pending = connectingAudioBuffer;
+            connectingAudioBuffer = [];
+            let sawSpeech = false;
+            for (const frame of pending) {
+              if (frame.speech) sawSpeech = true;
+              wsSend({ type: "audio", data: frame.data, speech: frame.speech });
+            }
+            if (state.noiseGate && sawSpeech) {
+              state.gateOpen = true;
+              lastLoudAt = performance.now();
+            }
+          } else {
+            connectingAudioBuffer = [];
+          }
           hideWelcome();
           renderChrome();
         } else if (msg.type === "audio") {

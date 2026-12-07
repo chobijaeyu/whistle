@@ -711,4 +711,92 @@ describe("public/index.html call startup cancellation and mic lifecycle", () => 
     expect(banner).toBeDefined();
     expect(banner?.textContent).toContain("模型回复似乎表示已发送");
   });
+
+  test("H2: buffers ~0.5s pre-roll + trigger + connecting audio and flushes in order on live_ready; clears on cancel/error", async () => {
+    const frameBase64 = (val: number) => {
+      const buf = new Int16Array([val, val, val, val]).buffer;
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]!);
+      return { buf, b64: btoa(bin) };
+    };
+
+    const h = createBrowserHarness();
+    h.state.callPhase = "standby";
+    h.state.voiceMode = "standby";
+
+    h.receive({
+      type: "speak_brief",
+      brief: { paneId: "t1", label: "whistle Claude", status: "done", spoken: "完成" },
+      spokenText: "完成",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 5000,
+    });
+    await Bun.sleep(5);
+    h.bufferSource?.onended?.();
+    await Bun.sleep(5);
+    h.resolveMic();
+    await Bun.sleep(5);
+
+    // Feed 4 quiet pre-roll frames (only last 3 + 2 trigger frames = 5 frames = ~0.5s should be kept)
+    const f0 = frameBase64(10);
+    const f1 = frameBase64(20);
+    const f2 = frameBase64(30);
+    const f3 = frameBase64(40);
+    const t1 = frameBase64(1000);
+    const t2 = frameBase64(1100);
+    const c1 = frameBase64(1200);
+    const c2 = frameBase64(1300);
+
+    h.workletNode?.port.onmessage?.({ data: { pcm: f0.buf, rms: 0.002 } });
+    h.workletNode?.port.onmessage?.({ data: { pcm: f1.buf, rms: 0.003 } });
+    h.workletNode?.port.onmessage?.({ data: { pcm: f2.buf, rms: 0.004 } });
+    h.workletNode?.port.onmessage?.({ data: { pcm: f3.buf, rms: 0.005 } });
+    // Two loud trigger frames promote to connecting
+    h.workletNode?.port.onmessage?.({ data: { pcm: t1.buf, rms: 0.02 } });
+    h.workletNode?.port.onmessage?.({ data: { pcm: t2.buf, rms: 0.02 } });
+    expect(h.state.callPhase).toBe("connecting");
+
+    // Frames captured while connecting are buffered, not sent yet
+    h.workletNode?.port.onmessage?.({ data: { pcm: c1.buf, rms: 0.025 } });
+    h.workletNode?.port.onmessage?.({ data: { pcm: c2.buf, rms: 0.02 } });
+    expect(h.sentMessages.filter((m) => m.type === "audio").length).toBe(0);
+
+    // On live_ready, all buffered frames flush in exact FIFO order
+    h.receive({ type: "live_ready", model: "gemini-4-live", resumed: false });
+    const flushed = h.sentMessages.filter((m) => m.type === "audio").map((m) => m.data);
+    expect(flushed).toEqual([f1.b64, f2.b64, f3.b64, t1.b64, t2.b64, c1.b64, c2.b64]);
+
+    // Now verify cancel/error while connecting clears buffered audio so next live_ready doesn't replay stale frames
+    const h2 = createBrowserHarness();
+    h2.state.callPhase = "standby";
+    h2.state.voiceMode = "standby";
+    h2.receive({
+      type: "speak_brief",
+      brief: { paneId: "t2", label: "whistle Claude", status: "done", spoken: "完成" },
+      spokenText: "完成",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 5000,
+    });
+    await Bun.sleep(5);
+    h2.bufferSource?.onended?.();
+    await Bun.sleep(5);
+    h2.resolveMic();
+    await Bun.sleep(5);
+
+    h2.workletNode?.port.onmessage?.({ data: { pcm: t1.buf, rms: 0.03 } }); // >= 2x threshold -> promotes immediately
+    expect(h2.state.callPhase).toBe("connecting");
+    h2.workletNode?.port.onmessage?.({ data: { pcm: c1.buf, rms: 0.02 } });
+    // Connect fails -> clears buffer
+    h2.receive({ type: "error", message: "connect failed" });
+    expect(h2.state.callPhase).toBe("standby");
+
+    // Start a fresh manual call and open live_ready -> stale frames must NOT be sent
+    h2.receive({ type: "remote_command", action: "start" });
+    await Bun.sleep(5);
+    h2.resolveMic();
+    await Bun.sleep(10);
+    h2.receive({ type: "live_ready", model: "gemini-4-live", resumed: false });
+    expect(h2.sentMessages.filter((m) => m.type === "audio").length).toBe(0);
+  });
 });
