@@ -722,6 +722,7 @@ describe("public/index.html call startup cancellation and mic lifecycle", () => 
     };
 
     const h = createBrowserHarness();
+    h.state.noiseGate = false;
     h.state.callPhase = "standby";
     h.state.voiceMode = "standby";
 
@@ -798,5 +799,64 @@ describe("public/index.html call startup cancellation and mic lifecycle", () => 
     await Bun.sleep(10);
     h2.receive({ type: "live_ready", model: "gemini-4-live", resumed: false });
     expect(h2.sentMessages.filter((m) => m.type === "audio").length).toBe(0);
+  });
+
+  test("H2 (review2): drops quiet frames before speech on buffer overflow and respects Noise Gate during flush", async () => {
+    const frameBase64 = (val: number) => {
+      const buf = new Int16Array([val, val, val, val]).buffer;
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]!);
+      return { buf, b64: btoa(bin) };
+    };
+
+    // (a) 105 frames: 3 quiet pre-roll + 2 loud speech frames (4, 5) + 100 quiet frames while connecting.
+    const h = createBrowserHarness();
+    h.state.noiseGate = false;
+    h.state.callPhase = "standby";
+    h.state.voiceMode = "standby";
+    h.receive({
+      type: "speak_brief",
+      brief: { paneId: "t1", label: "whistle Claude", status: "done", spoken: "完成" },
+      spokenText: "完成",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 5000,
+    });
+    await Bun.sleep(5);
+    h.bufferSource?.onended?.();
+    await Bun.sleep(5);
+    h.resolveMic();
+    await Bun.sleep(5);
+
+    for (let i = 1; i <= 3; i++) {
+      h.workletNode?.port.onmessage?.({ data: { pcm: frameBase64(i).buf, rms: 0.002 } });
+    }
+    const speech4 = frameBase64(4000);
+    const speech5 = frameBase64(5000);
+    h.workletNode?.port.onmessage?.({ data: { pcm: speech4.buf, rms: 0.02 } });
+    h.workletNode?.port.onmessage?.({ data: { pcm: speech5.buf, rms: 0.02 } });
+    expect(h.state.callPhase).toBe("connecting");
+
+    for (let i = 6; i <= 105; i++) {
+      h.workletNode?.port.onmessage?.({ data: { pcm: frameBase64(i).buf, rms: 0.001 } });
+    }
+    h.receive({ type: "live_ready", model: "gemini-4-live", resumed: false });
+    const flushedOverflow = h.sentMessages.filter((m) => m.type === "audio").map((m) => m.data);
+    expect(flushedOverflow).toContain(speech4.b64);
+    expect(flushedOverflow).toContain(speech5.b64);
+
+    // (b) With Noise Gate ON, manual start + 20 quiet frames during connecting must send 0 frames on live_ready.
+    const hGate = createBrowserHarness();
+    hGate.state.noiseGate = true;
+    hGate.receive({ type: "remote_command", action: "start" });
+    await Bun.sleep(5);
+    hGate.resolveMic();
+    await Bun.sleep(10);
+    expect(hGate.state.callPhase).toBe("connecting");
+    for (let i = 0; i < 20; i++) {
+      hGate.workletNode?.port.onmessage?.({ data: { pcm: frameBase64(i + 1).buf, rms: 0.001 } });
+    }
+    hGate.receive({ type: "live_ready", model: "gemini-4-live", resumed: false });
+    expect(hGate.sentMessages.filter((m) => m.type === "audio").length).toBe(0);
   });
 });

@@ -2065,7 +2065,11 @@
         if (state.callPhase === "connecting") {
           if (!state.muted) {
             connectingAudioBuffer.push({ data: arrayBufferToBase64(pcm), speech: rms >= RMS_THRESHOLD });
-            if (connectingAudioBuffer.length > CONNECTING_AUDIO_MAX_FRAMES) connectingAudioBuffer.shift();
+            if (connectingAudioBuffer.length > CONNECTING_AUDIO_MAX_FRAMES) {
+              const quietIdx = connectingAudioBuffer.findIndex((f) => !f.speech);
+              if (quietIdx !== -1) connectingAudioBuffer.splice(quietIdx, 1);
+              else connectingAudioBuffer.shift();
+            }
           }
           return;
         }
@@ -2407,6 +2411,7 @@
             connectingAudioBuffer = [];
             let sawSpeech = false;
             for (const frame of pending) {
+              if (state.noiseGate && !frame.speech) continue;
               if (frame.speech) sawSpeech = true;
               wsSend({ type: "audio", data: frame.data, speech: frame.speech });
             }
