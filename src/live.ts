@@ -178,7 +178,7 @@ const TOOLS: FunctionDeclaration[] = [
   {
     name: "send_to_agent",
     description:
-      "Send a clear, actionable text instruction to a specific herdr coding agent pane (which also appears live in Ovis). Always confirm destructive commands before sending.",
+      "Send a clear, actionable text instruction to a specific herdr coding agent pane (which also appears live in Ovis). Returns { ok: true } when delivered or { ok: false, reason } on failure. Always confirm destructive commands before sending.",
     behavior: Behavior.NON_BLOCKING,
     parameters: {
       type: Type.OBJECT,
@@ -211,7 +211,7 @@ const PACE_INSTRUCTIONS: Record<SpeechPace, string> = {
     "Speak quickly and concisely (roughly 1.45x normal speed) with tight rhythm, zero filler words, and no long pauses.",
 };
 
-function buildSystemInstruction(config: WhistleConfig, agents: HerdrAgent[], pace: SpeechPace): string {
+export function buildSystemInstruction(config: WhistleConfig, agents: HerdrAgent[], pace: SpeechPace): string {
   const roster =
     agents.length === 0
       ? "None currently detected."
@@ -231,7 +231,7 @@ function buildSystemInstruction(config: WhistleConfig, agents: HerdrAgent[], pac
     `Core behavior:`,
     `1. Be brief and conversational — 1 to 3 short sentences per turn. Never read raw code, file paths, or stack traces verbatim unless explicitly asked.`,
     `2. When you receive an [AGENT UPDATE] brief, naturally announce what finished or what needs the user's decision, and wait for their reply.`,
-    `3. When the user gives you an instruction for an agent, clarify if the target pane is ambiguous; otherwise call send_to_agent with a clean, well-structured prompt and briefly confirm you sent it.`,
+    `3. Whenever the user asks you to send an instruction or execute an action on an agent, you MUST actually call send_to_agent (clarify first if the target pane is ambiguous). NEVER claim that an instruction was sent, forwarded, or executed (e.g. "已发送", "发了", "让它去做了", "sent") until send_to_agent returns ok: true. If send_to_agent returns ok: false or fails, honestly tell the user it was NOT sent and state the exact failure reason.`,
     `4. Never auto-approve risky/destructive shell actions (e.g. force push, rm -rf, production deploy) without explicit spoken confirmation.`,
     `5. If the user asks "what happened" or about a specific error, call read_agent_detail to inspect the pane and summarize the exact point.`,
     `6. If the user says they are done for now (e.g. "好了", "先这样", "退下", "挂了吧", "that's all", "go to sleep"), give a very brief sign-off (2 to 5 words) and call sleep_companion to enter standby.`,

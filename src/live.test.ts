@@ -6,6 +6,7 @@ import {
   LIVE_RATES_PER_M,
   LiveBridge,
   UsageTracker,
+  buildSystemInstruction,
   type LiveOutboundEvent,
   type ResumptionState,
 } from "./live.ts";
@@ -431,6 +432,21 @@ describe("LiveBridge session ownership and lifecycle", () => {
       reason: "hc send exited with code 1: terminal closed",
       error: "hc send exited with code 1: terminal closed",
     });
+    bridge.close();
+  });
+
+  test("systemInstruction requires calling send_to_agent, forbids claiming sent before ok:true, and requires honest failure reporting", async () => {
+    const config = makeTestConfig();
+    const prompt = buildSystemInstruction(config, [], "brisk");
+    expect(prompt).toContain("MUST actually call send_to_agent");
+    expect(prompt).toContain("ok: true");
+    expect(prompt).toContain("ok: false");
+    expect(prompt).toContain("exact failure reason");
+
+    const { ai, connectCalls } = createMockGenAI();
+    const bridge = new LiveBridge(ai, config, makeStubRuntime(), () => {});
+    await bridge.connect();
+    expect(connectCalls[0]?.config?.systemInstruction).toBe(prompt);
     bridge.close();
   });
 });
