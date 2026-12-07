@@ -10,7 +10,7 @@ import {
   type UsageMetadata,
 } from "@google/genai";
 import type { SpeechPace, WhistleConfig } from "./config.ts";
-import { agentLabel, type AgentRuntime, type HerdrAgent } from "./herdr.ts";
+import { agentLabel, filterAgentTerminals, type AgentRuntime, type HerdrAgent } from "./herdr.ts";
 import { cleanTranscript, type AgentBrief } from "./summarizer.ts";
 
 /** Official Gemini Live API session resumption handle lifetime (2 hours). */
@@ -212,10 +212,11 @@ const PACE_INSTRUCTIONS: Record<SpeechPace, string> = {
 };
 
 export function buildSystemInstruction(config: WhistleConfig, agents: HerdrAgent[], pace: SpeechPace): string {
+  const aiAgents = filterAgentTerminals(agents);
   const roster =
-    agents.length === 0
+    aiAgents.length === 0
       ? "None currently detected."
-      : agents
+      : aiAgents
           .map((a) => {
             const bg = a.background_pending?.tasks.length
               ? ` | bg=[${a.background_pending.tasks.join(", ")}]`
@@ -634,7 +635,7 @@ export class LiveBridge {
 
     try {
       if (name === "list_agents") {
-        const agents = await this.herdr.listAgents();
+        const agents = filterAgentTerminals(await this.herdr.listAgents());
         result = {
           agents: agents.map((a) => ({
             pane_id: a.pane_id,

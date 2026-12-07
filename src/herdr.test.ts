@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { AgentStateTracker, agentLabel, extractOvisWorkspace, formatAgentKind, matchAgent, type HerdrAgent } from "./herdr.ts";
+import {
+  AgentStateTracker,
+  agentLabel,
+  extractOvisWorkspace,
+  filterAgentTerminals,
+  formatAgentKind,
+  isAgentTerminal,
+  matchAgent,
+  type HerdrAgent,
+} from "./herdr.ts";
 
 function makeAgent(overrides: Partial<HerdrAgent> = {}): HerdrAgent {
   return {
@@ -141,5 +150,33 @@ describe("agentLabel and naming without terminal title", () => {
     expect(matchAgent(map, "whistle")?.pane_id).toBe("t4n");
     expect(matchAgent(map, "claude")?.pane_id).toBe("t4n");
     expect(matchAgent(map, "128与AVP")).toBeUndefined();
+  });
+
+  test("isAgentTerminal and filterAgentTerminals exclude plain shells and empty agents", () => {
+    const cases: Array<[string | null, boolean]> = [
+      ["claude-code", true],
+      ["codex", true],
+      ["gemini-cli", true],
+      ["opencode", true],
+      ["zsh", false],
+      ["bash", false],
+      ["/bin/zsh", false],
+      ["-bash", false],
+      ["fish", false],
+      ["pwsh.exe", false],
+      ["sh", false],
+      [null, false],
+      ["", false],
+    ];
+    for (const [kind, expected] of cases) {
+      expect(isAgentTerminal({ agent: kind, display_agent: kind })).toBe(expected);
+    }
+    const mixed = [
+      makeAgent({ pane_id: "s1", agent: "zsh", display_agent: "zsh" }),
+      makeAgent({ pane_id: "a1", agent: "claude-code", display_agent: "claude-code" }),
+      makeAgent({ pane_id: "s2", agent: "bash", display_agent: "bash" }),
+      makeAgent({ pane_id: "a2", agent: "codex", display_agent: "codex" }),
+    ];
+    expect(filterAgentTerminals(mixed).map((a) => a.pane_id)).toEqual(["a1", "a2"]);
   });
 });

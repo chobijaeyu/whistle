@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { MediaModality, type GoogleGenAI, type LiveServerMessage, type Session } from "@google/genai";
 import { loadConfig } from "./config.ts";
-import type { AgentRuntime } from "./herdr.ts";
+import { mapHcTerminal, type HcTerminalRow } from "./herdr-core.ts";
+import type { AgentRuntime, HerdrAgent } from "./herdr.ts";
 import {
   LIVE_RATES_PER_M,
   LiveBridge,
@@ -447,6 +450,67 @@ describe("LiveBridge session ownership and lifecycle", () => {
     const bridge = new LiveBridge(ai, config, makeStubRuntime(), () => {});
     await bridge.connect();
     expect(connectCalls[0]?.config?.systemInstruction).toBe(prompt);
+    bridge.close();
+  });
+
+  test("roster in systemInstruction and list_agents excludes plain shells using real hc-ls.json fixture", async () => {
+    const raw = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "hc-ls.json"), "utf8")) as {
+      terminals: HcTerminalRow[];
+    };
+    const allAgents: HerdrAgent[] = raw.terminals.map(mapHcTerminal);
+    expect(allAgents.length).toBe(55);
+
+    const config = makeTestConfig();
+    const prompt = buildSystemInstruction(config, allAgents, "brisk");
+    expect(prompt).toContain("- daily-work Claude | pane_id=t4n | status=working");
+    expect(prompt).toContain("- personal-context-server Claude | pane_id=t4v | status=done");
+    expect(prompt).toContain("- daily-work Claude | pane_id=t4w | status=done");
+    expect(prompt).not.toContain("zsh");
+    expect(prompt).not.toContain("pane_id=t2q");
+    expect(prompt).not.toContain("kasumi");
+
+    const shellOnlyPrompt = buildSystemInstruction(
+      config,
+      allAgents.filter((a) => a.agent === "zsh"),
+      "brisk",
+    );
+    expect(shellOnlyPrompt).toContain("None currently detected.");
+
+    const { ai, handles } = createMockGenAI();
+    const events: LiveOutboundEvent[] = [];
+    const runtime: AgentRuntime = {
+      ...makeStubRuntime(),
+      getCachedAgents: () => allAgents,
+      listAgents: async () => allAgents,
+    };
+    const bridge = new LiveBridge(ai, config, runtime, (e) => events.push(e));
+    await bridge.connect();
+
+    handles[0]!.callbacks.onmessage?.({
+      toolCall: {
+        functionCalls: [{ id: "call-ls", name: "list_agents", args: {} }],
+      },
+    } as unknown as LiveServerMessage);
+    await Bun.sleep(10);
+
+    const responses = handles[0]!.sentToolResponses.flatMap(
+      (r) => (r as { functionResponses: Array<{ id: string; response: Record<string, unknown> }> }).functionResponses,
+    );
+    const listRes = responses.find((r) => r.id === "call-ls")?.response as {
+      agents: Array<{ pane_id: string; label: string; status: string; cwd: string | null }>;
+    };
+    expect(listRes.agents).toEqual([
+      { pane_id: "t4n", label: "daily-work Claude", status: "working", cwd: "/Users/yu/bravestudio/daily-work" },
+      {
+        pane_id: "t4v",
+        label: "personal-context-server Claude",
+        status: "done",
+        cwd: "/Users/yu/dev/personal-context-server",
+      },
+      { pane_id: "t4w", label: "daily-work Claude", status: "done", cwd: "/Users/yu/bravestudio/daily-work" },
+    ]);
+    const doneEvent = events.find((e) => e.type === "tool_call" && e.name === "list_agents" && e.status === "done");
+    expect(doneEvent && doneEvent.type === "tool_call" ? doneEvent.summary : null).toBe("3 agent(s)");
     bridge.close();
   });
 });

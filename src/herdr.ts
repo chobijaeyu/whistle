@@ -146,6 +146,46 @@ const AGENT_KIND_MAP: Record<string, string> = {
   goose: "Goose",
 };
 
+const PLAIN_SHELL_NAMES = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "fish",
+  "dash",
+  "ash",
+  "ksh",
+  "csh",
+  "tcsh",
+  "nu",
+  "nushell",
+  "pwsh",
+  "powershell",
+  "cmd",
+  "elvish",
+  "xonsh",
+]);
+
+function normalizeTerminalProgramName(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  const base = basename(trimmed.replace(/\\/g, "/"))
+    .replace(/^-+/, "")
+    .replace(/\.exe$/i, "")
+    .toLowerCase();
+  return base || null;
+}
+
+export function isAgentTerminal(agent: Pick<HerdrAgent, "agent" | "display_agent">): boolean {
+  const raw = agent.display_agent ?? agent.agent;
+  const program = normalizeTerminalProgramName(raw);
+  if (!program) return false;
+  return !PLAIN_SHELL_NAMES.has(program);
+}
+
+export function filterAgentTerminals<T extends Pick<HerdrAgent, "agent" | "display_agent">>(agents: T[]): T[] {
+  return agents.filter(isAgentTerminal);
+}
+
 export function formatAgentKind(raw: string | null | undefined): string {
   const trimmed = raw?.trim();
   if (!trimmed) return "agent";
