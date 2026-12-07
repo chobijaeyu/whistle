@@ -1222,6 +1222,7 @@
       callPhase: "idle", // "idle" | "standby" | "connecting" | "live"
       voiceMode: "idle", // server voice_state: "idle" | "standby" | "active" | "cooldown"
       cooldownEndsAt: null,
+      cooldownDeadlinePerf: null,
       pendingBriefs: 0,
       usage: null,
       muted: false,
@@ -1253,6 +1254,7 @@
     let nextPlayAt = 0;
     let activeSources = [];
     let lastLoudAt = 0;
+    let callAttemptId = 0;
 
     let lastAssistantBody = null;
     let lastUserBody = null;
@@ -1303,8 +1305,11 @@
       if (state.aiSpeaking) return { key: "ai_speaking", label: "AI Speaking", dot: "accent pulse" };
       if (state.activeTools > 0) return { key: "thinking", label: "Running Tool...", dot: "warn pulse" };
       if (state.userLevel > 0.12 || state.gateOpen) return { key: "user_speaking", label: "You're Speaking", dot: "ok pulse" };
-      if (state.voiceMode === "cooldown" && state.cooldownEndsAt) {
-        const left = Math.max(0, Math.ceil((state.cooldownEndsAt - Date.now()) / 1000));
+      if (state.voiceMode === "cooldown" && (state.cooldownDeadlinePerf || state.cooldownEndsAt)) {
+        const remainMs = state.cooldownDeadlinePerf
+          ? state.cooldownDeadlinePerf - performance.now()
+          : state.cooldownEndsAt - Date.now();
+        const left = Math.max(0, Math.ceil(remainMs / 1000));
         return { key: "cooldown", label: `Hot Mic · ${left}s`, dot: "accent" };
       }
       return { key: "listening", label: "Listening", dot: "ok" };
@@ -1350,11 +1355,11 @@
       const canStart = state.wsConnected && state.hasApiKey && !isConnecting;
 
       el.callBtn.classList.toggle("live", isLive);
-      el.callBtn.disabled = isLive ? false : !canStart;
-      el.callBtnLabel.textContent = isLive ? "Standby" : isConnecting ? "Connecting..." : "Talk";
+      el.callBtn.disabled = isLive || isConnecting ? false : !canStart;
+      el.callBtnLabel.textContent = isLive ? "Standby" : isConnecting ? "Cancel" : "Talk";
 
-      el.standbyBtn.disabled = !canStart && !isStandby && !isLive;
-      el.standbyBtnLabel.textContent = isStandby || isLive ? "Disarm" : "Arm Standby";
+      el.standbyBtn.disabled = !canStart && !isStandby && !isLive && !isConnecting;
+      el.standbyBtnLabel.textContent = isStandby || isLive || isConnecting ? "Disarm" : "Arm Standby";
 
       if (el.welcomeStandbyBtn) {
         el.welcomeStandbyBtn.disabled = !canStart || isLive || isStandby;
@@ -1697,8 +1702,8 @@
       };
     }
 
-    async function startMic() {
-      micStream = await navigator.mediaDevices.getUserMedia({
+    async function startMic(attemptId) {
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
           echoCancellation: true,
@@ -1706,8 +1711,12 @@
           autoGainControl: true,
         },
       });
-      captureCtx = new AudioContext();
-      const source = captureCtx.createMediaStreamSource(micStream);
+      if (attemptId !== callAttemptId) {
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+      const ctx = new AudioContext();
+      const source = ctx.createMediaStreamSource(stream);
 
       const workletCode = `
         class Pcm16Downsampler extends AudioWorkletProcessor {
@@ -1742,11 +1751,24 @@
         registerProcessor("pcm16-downsampler", Pcm16Downsampler);
       `;
       const blobUrl = URL.createObjectURL(new Blob([workletCode], { type: "application/javascript" }));
-      await captureCtx.audioWorklet.addModule(blobUrl);
+      try {
+        await ctx.audioWorklet.addModule(blobUrl);
+      } catch (err) {
+        URL.revokeObjectURL(blobUrl);
+        void ctx.close();
+        stream.getTracks().forEach((t) => t.stop());
+        throw err;
+      }
       URL.revokeObjectURL(blobUrl);
 
-      workletNode = new AudioWorkletNode(captureCtx, "pcm16-downsampler");
-      workletNode.port.onmessage = ({ data }) => {
+      if (attemptId !== callAttemptId) {
+        void ctx.close();
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+
+      const node = new AudioWorkletNode(ctx, "pcm16-downsampler");
+      node.port.onmessage = ({ data }) => {
         const { pcm, rms } = data;
         const normalized = Math.min(1, rms * 8.5);
         state.userLevel = state.muted ? 0 : state.userLevel * 0.45 + normalized * 0.55;
@@ -1755,7 +1777,7 @@
 
         const now = performance.now();
         if (!state.noiseGate) {
-          wsSend({ type: "audio", data: arrayBufferToBase64(pcm) });
+          wsSend({ type: "audio", data: arrayBufferToBase64(pcm), speech: rms >= RMS_THRESHOLD });
           return;
         }
         const prevGate = state.gateOpen;
@@ -1764,7 +1786,7 @@
           lastLoudAt = now;
         }
         if (state.gateOpen) {
-          wsSend({ type: "audio", data: arrayBufferToBase64(pcm) });
+          wsSend({ type: "audio", data: arrayBufferToBase64(pcm), speech: true });
           if (now - lastLoudAt > GATE_HANG_MS) {
             state.gateOpen = false;
             wsSend({ type: "audio_end" });
@@ -1773,8 +1795,12 @@
         if (prevGate !== state.gateOpen) renderChrome();
       };
 
-      source.connect(workletNode);
-      workletNode.connect(captureCtx.destination);
+      micStream = stream;
+      captureCtx = ctx;
+      workletNode = node;
+      source.connect(node);
+      node.connect(ctx.destination);
+      return true;
     }
 
     function stopMic() {
@@ -1856,9 +1882,9 @@
 
     function syncCooldownTicker() {
       stopCooldownTicker();
-      if (state.voiceMode === "cooldown" && state.cooldownEndsAt) {
+      if (state.voiceMode === "cooldown" && (state.cooldownDeadlinePerf || state.cooldownEndsAt)) {
         cooldownTicker = setInterval(() => {
-          if (state.voiceMode !== "cooldown" || !state.cooldownEndsAt) {
+          if (state.voiceMode !== "cooldown" || (!state.cooldownDeadlinePerf && !state.cooldownEndsAt)) {
             stopCooldownTicker();
             return;
           }
@@ -1885,43 +1911,55 @@
     async function startActiveCall(sendStartMessage = true) {
       if (!state.wsConnected || !state.hasApiKey) return;
       if (state.callPhase === "live" || state.callPhase === "connecting") return;
+      const wasStandby = state.callPhase === "standby" || state.voiceMode === "standby";
+      const attemptId = ++callAttemptId;
       state.callPhase = "connecting";
       renderChrome();
       try {
         const ctx = ensurePlayCtx();
         await ctx.resume();
-        await startMic();
+        if (attemptId !== callAttemptId) return;
+        const micReady = await startMic(attemptId);
+        if (!micReady || attemptId !== callAttemptId) return;
         if (sendStartMessage) {
           wsSend({ type: "start_call", pace: state.speechPace });
         }
       } catch (err) {
+        if (attemptId !== callAttemptId) return;
         stopMic();
-        state.callPhase = state.voiceMode === "standby" ? "standby" : "idle";
-        renderChrome();
+        if (wasStandby) {
+          enterStandbyLocally(!sendStartMessage, "mic_error");
+        } else {
+          disarmLocally(!sendStartMessage);
+        }
         appendError(`Microphone error: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
-    function enterStandbyLocally(notifyServer = true) {
+    function enterStandbyLocally(notifyServer = true, reason = undefined) {
+      callAttemptId += 1;
       stopCooldownTicker();
       state.callPhase = "standby";
       state.voiceMode = "standby";
       state.cooldownEndsAt = null;
+      state.cooldownDeadlinePerf = null;
       state.muted = false;
       state.activeTools = 0;
       stopMic();
       flushPlayback();
       lastAssistantBody = null;
       lastUserBody = null;
-      if (notifyServer) wsSend({ type: "enter_standby" });
+      if (notifyServer) wsSend(reason ? { type: "enter_standby", reason } : { type: "enter_standby" });
       renderChrome();
     }
 
     function disarmLocally(notifyServer = true) {
+      callAttemptId += 1;
       stopCooldownTicker();
       state.callPhase = "idle";
       state.voiceMode = "idle";
       state.cooldownEndsAt = null;
+      state.cooldownDeadlinePerf = null;
       state.muted = false;
       state.activeTools = 0;
       stopMic();
@@ -1935,13 +1973,13 @@
     async function toggleCall() {
       if (state.callPhase === "idle" || state.callPhase === "standby") {
         await startActiveCall(true);
-      } else if (state.callPhase === "live") {
+      } else if (state.callPhase === "live" || state.callPhase === "connecting") {
         enterStandbyLocally(true);
       }
     }
 
     async function toggleStandby() {
-      if (state.callPhase === "standby" || state.callPhase === "live") {
+      if (state.callPhase === "standby" || state.callPhase === "live" || state.callPhase === "connecting") {
         disarmLocally(true);
       } else if (state.callPhase === "idle") {
         await armStandby();
@@ -2007,6 +2045,10 @@
         } else if (msg.type === "voice_state") {
           state.voiceMode = msg.state || "idle";
           state.cooldownEndsAt = msg.cooldownEndsAt || null;
+          state.cooldownDeadlinePerf =
+            typeof msg.cooldownMs === "number" && msg.cooldownMs > 0
+              ? performance.now() + msg.cooldownMs
+              : null;
           if (msg.state === "standby" && state.callPhase !== "standby") {
             enterStandbyLocally(false);
           } else if (msg.state === "idle" && state.callPhase !== "idle") {
@@ -2023,11 +2065,14 @@
           if (msg.action === "start") {
             void startActiveCall(true);
           } else if (msg.action === "stop") {
-            if (state.callPhase === "live") enterStandbyLocally(true);
+            if (state.callPhase === "live" || state.callPhase === "connecting") {
+              enterStandbyLocally(true);
+            }
           } else if (msg.action === "toggle") {
             void toggleCall();
           }
         } else if (msg.type === "live_ready") {
+          if (state.callPhase !== "connecting" && state.callPhase !== "live") return;
           state.callPhase = "live";
           hideWelcome();
           renderChrome();
@@ -2071,6 +2116,7 @@
       };
 
       ws.onclose = () => {
+        callAttemptId += 1;
         state.wsConnected = false;
         if (state.callPhase !== "idle") disarmLocally(false);
         renderChrome();

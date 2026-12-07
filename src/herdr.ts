@@ -81,11 +81,16 @@ export class AgentStateTracker {
     return this.seen.get(paneId);
   }
 
-  prune(activePaneIds: Iterable<string>): void {
+  prune(activePaneIds: Iterable<string>): number {
     const keep = new Set(activePaneIds);
+    let removed = 0;
     for (const id of this.seen.keys()) {
-      if (!keep.has(id)) this.seen.delete(id);
+      if (!keep.has(id)) {
+        this.seen.delete(id);
+        removed += 1;
+      }
     }
+    return removed;
   }
 
   observe(agent: HerdrAgent): "done" | "blocked" | null {

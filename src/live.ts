@@ -44,6 +44,7 @@ export class UsageTracker {
   private audioOutputTokens = 0;
   private textOutputTokens = 0;
   private thinkingTokens = 0;
+  private unattributedTokens = 0;
   private turns = 0;
 
   private addInputDetails(details: ModalityTokenCount[] | undefined, fallbackTotal: number | undefined): void {
@@ -79,25 +80,35 @@ export class UsageTracker {
     }
   }
 
+  private categorizedTokens(): number {
+    return (
+      this.audioInputTokens +
+      this.textInputTokens +
+      this.mediaInputTokens +
+      this.audioOutputTokens +
+      this.textOutputTokens +
+      this.thinkingTokens
+    );
+  }
+
   record(meta: UsageMetadata): UsageSnapshot {
     this.turns += 1;
+    const before = this.categorizedTokens();
     this.addInputDetails(meta.promptTokensDetails, meta.promptTokenCount);
     this.addInputDetails(meta.toolUsePromptTokensDetails, meta.toolUsePromptTokenCount);
     this.addOutputDetails(meta.responseTokensDetails, meta.responseTokenCount);
     if (meta.thoughtsTokenCount && meta.thoughtsTokenCount > 0) {
       this.thinkingTokens += meta.thoughtsTokenCount;
     }
+    const categorizedDelta = this.categorizedTokens() - before;
+    if (meta.totalTokenCount && meta.totalTokenCount > categorizedDelta) {
+      this.unattributedTokens += meta.totalTokenCount - categorizedDelta;
+    }
     return this.snapshot();
   }
 
   snapshot(): UsageSnapshot {
-    const totalTokens =
-      this.audioInputTokens +
-      this.textInputTokens +
-      this.mediaInputTokens +
-      this.audioOutputTokens +
-      this.textOutputTokens +
-      this.thinkingTokens;
+    const totalTokens = this.categorizedTokens() + this.unattributedTokens;
     const estimatedCostUsd =
       (this.audioInputTokens * LIVE_RATES_PER_M.audioInput +
         this.textInputTokens * LIVE_RATES_PER_M.textInput +
@@ -128,7 +139,7 @@ export type LiveOutboundEvent =
   | { type: "live_ready"; model: string; resumed: boolean }
   | { type: "audio"; data: string; mimeType: string }
   | { type: "interrupted" }
-  | { type: "turn_complete" }
+  | { type: "turn_complete"; interactionStatus?: string }
   | { type: "transcript"; role: "user" | "assistant"; text: string }
   | { type: "tool_call"; name: string; args: Record<string, unknown>; status: "running" | "done" | "error"; summary?: string }
   | { type: "usage"; usage: UsageSnapshot }
@@ -222,7 +233,8 @@ export interface LiveBridgeOptions {
   pace?: SpeechPace;
   resumption?: ResumptionState | null;
   usageTracker?: UsageTracker;
-  onResumptionUpdate?: (state: ResumptionState) => void;
+  onResumptionUpdate?: (state: ResumptionState | null) => void;
+  onReconnected?: () => void;
 }
 
 export class LiveBridge {
@@ -231,9 +243,11 @@ export class LiveBridge {
   private readonly herdr: AgentRuntime;
   private readonly emit: (event: LiveOutboundEvent) => void;
   private readonly usageTracker: UsageTracker;
-  private readonly onResumptionUpdate?: (state: ResumptionState) => void;
+  private readonly onResumptionUpdate?: (state: ResumptionState | null) => void;
+  private readonly onReconnected?: () => void;
   private pace: SpeechPace;
   private session: Session | null = null;
+  private sessionEpoch = 0;
   private resumption: ResumptionState | null;
   private closed = false;
   private reconnecting = false;
@@ -254,6 +268,7 @@ export class LiveBridge {
     this.resumption = options.resumption ?? null;
     this.usageTracker = options.usageTracker ?? new UsageTracker();
     this.onResumptionUpdate = options.onResumptionUpdate;
+    this.onReconnected = options.onReconnected;
   }
 
   isOpen(): boolean {
@@ -273,6 +288,13 @@ export class LiveBridge {
     return this.resumption;
   }
 
+  private refreshResumptionOnSessionEnd(now = Date.now()): void {
+    if (!this.resumption) return;
+    const nextState: ResumptionState = { handle: this.resumption.handle, updatedAt: now };
+    this.resumption = nextState;
+    this.onResumptionUpdate?.(nextState);
+  }
+
   async connect(): Promise<void> {
     if (!this.config.geminiApiKey) {
       throw new Error("GEMINI_API_KEY is not set. Add it to .env and restart whistle.");
@@ -287,46 +309,69 @@ export class LiveBridge {
       ? { voiceConfig: { prebuiltVoiceConfig: { voiceName: this.config.liveVoice } } }
       : undefined;
     const validResumption = this.getValidResumption();
+    const epoch = ++this.sessionEpoch;
+    let established = false;
+    let closedEarlyReason: string | null = null;
 
-    const session = await this.ai.live.connect({
-      model: this.config.liveModel,
-      config: {
-        responseModalities: [Modality.AUDIO],
-        ...(speechConfig ? { speechConfig } : {}),
-        thinkingConfig: { thinkingLevel: this.config.liveThinking },
-        contextWindowCompression: {
-          triggerTokens: String(this.config.liveTriggerTokens),
-          slidingWindow: { targetTokens: String(this.config.liveTargetTokens) },
+    let session: Session;
+    try {
+      session = await this.ai.live.connect({
+        model: this.config.liveModel,
+        config: {
+          responseModalities: [Modality.AUDIO],
+          ...(speechConfig ? { speechConfig } : {}),
+          thinkingConfig: { thinkingLevel: this.config.liveThinking },
+          contextWindowCompression: {
+            triggerTokens: String(this.config.liveTriggerTokens),
+            slidingWindow: { targetTokens: String(this.config.liveTargetTokens) },
+          },
+          sessionResumption: validResumption ? { handle: validResumption.handle } : {},
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          systemInstruction: buildSystemInstruction(this.config, agents, this.pace),
+          tools: [{ functionDeclarations: TOOLS }],
         },
-        sessionResumption: validResumption ? { handle: validResumption.handle } : {},
-        inputAudioTranscription: {},
-        outputAudioTranscription: {},
-        systemInstruction: buildSystemInstruction(this.config, agents, this.pace),
-        tools: [{ functionDeclarations: TOOLS }],
-      },
-      callbacks: {
-        onmessage: (message: LiveServerMessage) => {
-          this.handleMessage(message);
+        callbacks: {
+          onmessage: (message: LiveServerMessage) => {
+            if (epoch !== this.sessionEpoch || this.closed) return;
+            this.handleMessage(epoch, message);
+          },
+          onerror: (err: ErrorEvent) => {
+            if (epoch !== this.sessionEpoch || this.closed) return;
+            if (!established) return;
+            this.emit({ type: "error", message: err.message || "Gemini Live WebSocket error" });
+          },
+          onclose: (event: CloseEvent) => {
+            if (epoch !== this.sessionEpoch) return;
+            if (!established) {
+              closedEarlyReason = event.reason || `code ${event.code}`;
+              return;
+            }
+            if (this.session !== null) {
+              this.refreshResumptionOnSessionEnd();
+            }
+            this.session = null;
+            if (this.closed || this.reconnecting) return;
+            if (this.getValidResumption() && this.reconnectAttempts < 2) {
+              console.warn(
+                `[whistle:live] unexpected close (${event.reason || `code ${event.code}`}), attempting seamless resume...`,
+              );
+              void this.reconnectSeamlessly("unexpected_close");
+              return;
+            }
+            this.emit({ type: "live_closed", reason: event.reason || `code ${event.code}` });
+          },
         },
-        onerror: (err: ErrorEvent) => {
-          this.emit({ type: "error", message: err.message || "Gemini Live WebSocket error" });
-        },
-        onclose: (event: CloseEvent) => {
-          if (this.session === session) this.session = null;
-          if (this.closed || this.reconnecting) return;
-          if (this.getValidResumption() && this.reconnectAttempts < 2) {
-            console.warn(
-              `[whistle:live] unexpected close (${event.reason || `code ${event.code}`}), attempting seamless resume...`,
-            );
-            void this.reconnectSeamlessly("unexpected_close");
-            return;
-          }
-          this.emit({ type: "live_closed", reason: event.reason || `code ${event.code}` });
-        },
-      },
-    });
+      });
+    } catch (err) {
+      if (validResumption && this.resumption?.handle === validResumption.handle) {
+        this.resumption = null;
+        this.onResumptionUpdate?.(null);
+      }
+      throw err;
+    }
 
-    if (this.closed) {
+    if (this.closed || epoch !== this.sessionEpoch) {
       try {
         session.close();
       } catch {
@@ -335,9 +380,25 @@ export class LiveBridge {
       return;
     }
 
+    if (closedEarlyReason !== null) {
+      try {
+        session.close();
+      } catch {
+        // ignore
+      }
+      if (validResumption && this.resumption?.handle === validResumption.handle) {
+        this.resumption = null;
+        this.onResumptionUpdate?.(null);
+      }
+      throw new Error(`Live connection closed before setup completed (${closedEarlyReason})`);
+    }
+
+    established = true;
     this.session = session;
     this.reconnectAttempts = 0;
-    if (!isReconnect) {
+    if (isReconnect) {
+      this.onReconnected?.();
+    } else {
       this.emit({ type: "live_ready", model: this.config.liveModel, resumed: Boolean(validResumption) });
     }
   }
@@ -346,9 +407,12 @@ export class LiveBridge {
     if (this.closed || this.reconnecting) return;
     this.reconnecting = true;
     this.reconnectAttempts += 1;
+    const hadHandle = Boolean(this.getValidResumption());
+    this.sessionEpoch += 1;
     const oldSession = this.session;
-    this.session = null;
     if (oldSession) {
+      this.refreshResumptionOnSessionEnd();
+      this.session = null;
       try {
         oldSession.close();
       } catch {
@@ -357,7 +421,11 @@ export class LiveBridge {
     }
     try {
       await this.openSession(true);
-      console.log(`[whistle:live] seamlessly resumed after ${reason}`);
+      if (this.isOpen()) {
+        console.log(
+          `[whistle:live] ${hadHandle ? "seamlessly resumed" : "reconnected (fresh session)"} after ${reason}`,
+        );
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(`[whistle:live] seamless resume failed after ${reason}:`, msg);
@@ -389,21 +457,41 @@ export class LiveBridge {
     });
   }
 
-  announceBrief(brief: AgentBrief): void {
-    if (!this.session || this.closed) return;
-    const lines = [
-      `[AGENT UPDATE]`,
-      `Agent: ${brief.label} (pane_id=${brief.paneId})`,
-      `Status: ${brief.status}`,
-      `Summary: ${brief.spoken}`,
-      brief.decision ? `Needs decision: ${brief.decision}` : null,
-      `Please announce this update to the user concisely right now.`,
-    ].filter((l): l is string => l !== null);
+  announceBrief(brief: AgentBrief): boolean {
+    return this.announceBriefs([brief]);
+  }
+
+  announceBriefs(briefs: AgentBrief[]): boolean {
+    if (!this.session || this.closed || briefs.length === 0) return false;
+    const text =
+      briefs.length === 1
+        ? [
+            `[AGENT UPDATE]`,
+            `Agent: ${briefs[0]!.label} (pane_id=${briefs[0]!.paneId})`,
+            `Status: ${briefs[0]!.status}`,
+            `Summary: ${briefs[0]!.spoken}`,
+            briefs[0]!.decision ? `Needs decision: ${briefs[0]!.decision}` : null,
+            `Please announce this update to the user concisely right now.`,
+          ]
+            .filter((l): l is string => l !== null)
+            .join("\n")
+        : [
+            `[AGENT UPDATES (${briefs.length})]`,
+            ...briefs.flatMap((b, i) =>
+              [
+                `${i + 1}. Agent: ${b.label} (pane_id=${b.paneId}) | Status: ${b.status}`,
+                `   Summary: ${b.spoken}`,
+                b.decision ? `   Needs decision: ${b.decision}` : null,
+              ].filter((l): l is string => l !== null),
+            ),
+            `Please announce these updates to the user concisely in one short summary right now.`,
+          ].join("\n");
 
     this.session.sendClientContent({
-      turns: [{ role: "user", parts: [{ text: lines.join("\n") }] }],
+      turns: [{ role: "user", parts: [{ text }] }],
       turnComplete: true,
     });
+    return true;
   }
 
   setPace(pace: SpeechPace): void {
@@ -424,17 +512,21 @@ export class LiveBridge {
 
   close(): void {
     this.closed = true;
+    this.sessionEpoch += 1;
     if (this.session) {
+      this.refreshResumptionOnSessionEnd();
+      const s = this.session;
+      this.session = null;
       try {
-        this.session.close();
+        s.close();
       } catch {
         // ignore close race
       }
-      this.session = null;
     }
   }
 
-  private handleMessage(message: LiveServerMessage): void {
+  private handleMessage(epoch: number, message: LiveServerMessage): void {
+    if (epoch !== this.sessionEpoch || this.closed) return;
     if (message.sessionResumptionUpdate?.newHandle) {
       const nextState: ResumptionState = {
         handle: message.sessionResumptionUpdate.newHandle,
@@ -476,18 +568,24 @@ export class LiveBridge {
         }
       }
       if (content.turnComplete) {
-        this.emit({ type: "turn_complete" });
+        this.emit({ type: "turn_complete", interactionStatus: content.interactionStatus });
       }
     }
 
     const calls = message.toolCall?.functionCalls ?? [];
     for (const call of calls) {
       if (!call.id || !call.name) continue;
-      void this.executeTool(call.id, call.name, (call.args ?? {}) as Record<string, unknown>);
+      void this.executeTool(epoch, call.id, call.name, (call.args ?? {}) as Record<string, unknown>);
     }
   }
 
-  private async executeTool(id: string, name: string, args: Record<string, unknown>): Promise<void> {
+  private async executeTool(
+    epoch: number,
+    id: string,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<void> {
+    if (epoch !== this.sessionEpoch || this.closed) return;
     this.emit({ type: "tool_call", name, args, status: "running" });
     let result: Record<string, unknown>;
     let summary = "";
@@ -526,8 +624,9 @@ export class LiveBridge {
         const reason = typeof args["reason"] === "string" ? args["reason"].trim() : undefined;
         result = { ok: true, mode: "standby" };
         summary = reason ? `standby (${reason})` : "entering standby";
+        if (epoch !== this.sessionEpoch || this.closed) return;
         this.emit({ type: "tool_call", name, args, status: "done", summary });
-        if (this.session && !this.closed) {
+        if (this.session) {
           this.session.sendToolResponse({
             functionResponses: [{ id, name, response: result }],
           });
@@ -538,14 +637,16 @@ export class LiveBridge {
         throw new Error(`Unknown tool: ${name}`);
       }
 
+      if (epoch !== this.sessionEpoch || this.closed) return;
       this.emit({ type: "tool_call", name, args, status: "done", summary });
     } catch (err) {
+      if (epoch !== this.sessionEpoch || this.closed) return;
       const msg = err instanceof Error ? err.message : String(err);
       result = { error: msg };
       this.emit({ type: "tool_call", name, args, status: "error", summary: msg });
     }
 
-    if (this.session && !this.closed) {
+    if (epoch === this.sessionEpoch && this.session && !this.closed) {
       this.session.sendToolResponse({
         functionResponses: [{ id, name, response: result }],
       });

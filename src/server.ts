@@ -7,6 +7,7 @@ import { createRuntime } from "./herdr-core.ts";
 import {
   LiveBridge,
   UsageTracker,
+  type LiveBridgeOptions,
   type LiveOutboundEvent,
   type ResumptionState,
   type UsageSnapshot,
@@ -71,6 +72,17 @@ export class PendingBriefQueue {
     return this.items.splice(0, this.items.length);
   }
 
+  requeueIfAbsent(briefs: AgentBrief[]): void {
+    for (let i = briefs.length - 1; i >= 0; i--) {
+      const brief = briefs[i]!;
+      if (this.items.some((b) => b.paneId === brief.paneId)) continue;
+      this.items.unshift(brief);
+    }
+    while (this.items.length > this.maxSize) {
+      this.items.shift();
+    }
+  }
+
   size(): number {
     return this.items.length;
   }
@@ -82,9 +94,30 @@ export class PendingBriefQueue {
 
 export type VoiceMode = "idle" | "standby" | "active" | "cooldown";
 
-interface ClientSocketData {
-  bridge: LiveBridge | null;
+export interface LiveBridgeLike {
+  isOpen(): boolean;
+  connect(): Promise<void>;
+  close(): void;
+  getResumptionState(): ResumptionState | null;
+  pushAudio(base64Pcm16: string): void;
+  endAudio(): void;
+  sendText(text: string): void;
+  announceBrief(brief: AgentBrief): boolean;
+  announceBriefs(briefs: AgentBrief[]): boolean;
+  setPace(pace: SpeechPace): void;
+  updateRoster(agents: HerdrAgent[]): void;
+}
+
+export type BridgeFactory = (
+  emit: (event: LiveOutboundEvent) => void,
+  options: LiveBridgeOptions,
+) => LiveBridgeLike;
+
+export interface ClientSocketData {
+  bridge: LiveBridgeLike | null;
   connecting: boolean;
+  liveGen: number;
+  lastActiveSeq: number;
   pace: SpeechPace;
   voiceMode: VoiceMode;
   armed: boolean;
@@ -97,7 +130,125 @@ interface ClientSocketData {
   activeToolCount: number;
 }
 
-type ServerMessage =
+export interface VoiceClient {
+  data: ClientSocketData;
+  send(raw: string): unknown;
+}
+
+export function createClientSocketData(pace: SpeechPace, lastActiveSeq = 0): ClientSocketData {
+  return {
+    bridge: null,
+    connecting: false,
+    liveGen: 0,
+    lastActiveSeq,
+    pace,
+    voiceMode: "idle",
+    armed: false,
+    resumption: null,
+    usageTracker: new UsageTracker(),
+    cooldownTimer: null,
+    cooldownEndsAt: null,
+    sleepPending: false,
+    sleepTimer: null,
+    activeToolCount: 0,
+  };
+}
+
+function pickMostRecentlyActive<T extends VoiceClient>(candidates: T[]): T | null {
+  let best: T | null = null;
+  for (const c of candidates) {
+    if (!best || c.data.lastActiveSeq > best.data.lastActiveSeq) {
+      best = c;
+    }
+  }
+  return best;
+}
+
+export type BriefDeliveryTarget<T extends VoiceClient = VoiceClient> =
+  | { kind: "open"; client: T }
+  | { kind: "connecting"; client: T }
+  | { kind: "standby"; client: T }
+  | { kind: "none" };
+
+export function selectBriefDeliveryTarget<T extends VoiceClient>(clients: Iterable<T>): BriefDeliveryTarget<T> {
+  const list = [...clients];
+  const open = pickMostRecentlyActive(list.filter((c) => c.data.bridge?.isOpen()));
+  if (open) return { kind: "open", client: open };
+
+  const connecting = pickMostRecentlyActive(list.filter((c) => c.data.connecting));
+  if (connecting) return { kind: "connecting", client: connecting };
+
+  const standby = pickMostRecentlyActive(
+    list.filter((c) => c.data.armed && c.data.voiceMode === "standby" && !c.data.connecting),
+  );
+  if (standby) return { kind: "standby", client: standby };
+
+  return { kind: "none" };
+}
+
+export function selectRemoteCommandTargets<T extends VoiceClient>(
+  clients: Iterable<T>,
+  action: "toggle" | "start" | "stop",
+): T[] {
+  const list = [...clients];
+  if (list.length === 0) return [];
+  if (action === "stop") {
+    // Send stop to every tab so any tab waiting on browser mic permission cancels before start_call.
+    return list;
+  }
+
+  const active = list.filter(
+    (c) =>
+      c.data.connecting ||
+      c.data.voiceMode === "active" ||
+      c.data.voiceMode === "cooldown" ||
+      Boolean(c.data.bridge?.isOpen()),
+  );
+
+  if (action === "toggle") {
+    if (active.length > 0) return active;
+    const preferred =
+      pickMostRecentlyActive(list.filter((c) => c.data.armed || c.data.voiceMode === "standby")) ??
+      pickMostRecentlyActive(list);
+    return preferred ? [preferred] : [];
+  }
+
+  // action === "start"
+  const existing = pickMostRecentlyActive(active);
+  if (existing) return [existing];
+  const preferred =
+    pickMostRecentlyActive(list.filter((c) => c.data.armed || c.data.voiceMode === "standby")) ??
+    pickMostRecentlyActive(list);
+  return preferred ? [preferred] : [];
+}
+
+function emptyUsage(): UsageSnapshot {
+  return {
+    audioInputTokens: 0,
+    textInputTokens: 0,
+    mediaInputTokens: 0,
+    audioOutputTokens: 0,
+    textOutputTokens: 0,
+    thinkingTokens: 0,
+    totalTokens: 0,
+    turns: 0,
+    estimatedCostUsd: 0,
+  };
+}
+
+function addUsage(target: UsageSnapshot, delta: UsageSnapshot): void {
+  target.audioInputTokens += delta.audioInputTokens;
+  target.textInputTokens += delta.textInputTokens;
+  target.mediaInputTokens += delta.mediaInputTokens;
+  target.audioOutputTokens += delta.audioOutputTokens;
+  target.textOutputTokens += delta.textOutputTokens;
+  target.thinkingTokens += delta.thinkingTokens;
+  target.totalTokens += delta.totalTokens;
+  target.turns += delta.turns;
+  target.estimatedCostUsd += delta.estimatedCostUsd;
+}
+
+export type ServerMessage =
   | LiveOutboundEvent
   | {
       type: "status";
@@ -111,7 +262,13 @@ type ServerMessage =
   | { type: "brief_state"; busyPanes: string[] }
   | { type: "pending_briefs"; count: number }
   | { type: "brief"; brief: AgentBrief }
-  | { type: "voice_state"; state: VoiceMode; cooldownEndsAt?: number | null; reason?: string }
+  | {
+      type: "voice_state";
+      state: VoiceMode;
+      cooldownEndsAt?: number | null;
+      cooldownMs?: number | null;
+      reason?: string;
+    }
   | { type: "wake_call"; reason: "agent_brief" | "remote"; briefLabel?: string }
   | { type: "remote_command"; action: "toggle" | "start" | "stop" };
 
@@ -125,17 +282,369 @@ interface PublicConfig {
   hasApiKey: boolean;
 }
 
-type ClientMessage =
+export type ClientMessage =
   | { type: "arm_standby"; pace?: string }
   | { type: "disarm" }
   | { type: "start_call"; pace?: string }
   | { type: "enter_standby"; reason?: string }
   | { type: "stop_call" }
   | { type: "set_pace"; pace: string }
-  | { type: "audio"; data: string }
+  | { type: "audio"; data: string; speech?: boolean }
   | { type: "audio_end" }
   | { type: "text"; text: string }
   | { type: "brief_agent"; paneId: string };
+
+export interface VoiceCoordinatorOptions {
+  cooldownSec: number;
+  pendingBriefs: PendingBriefQueue;
+  createBridge: BridgeFactory | null;
+  sleepTimeoutMs?: number;
+  sleepGraceMs?: number;
+}
+
+export class VoiceCoordinator {
+  readonly clients = new Set<VoiceClient>();
+  private readonly cooldownSec: number;
+  private readonly pendingBriefs: PendingBriefQueue;
+  private readonly createBridge: BridgeFactory | null;
+  private readonly sleepTimeoutMs: number;
+  private readonly sleepGraceMs: number;
+  private readonly archivedUsage: UsageSnapshot = emptyUsage();
+  private activitySeq = 0;
+
+  constructor(options: VoiceCoordinatorOptions) {
+    this.cooldownSec = options.cooldownSec;
+    this.pendingBriefs = options.pendingBriefs;
+    this.createBridge = options.createBridge;
+    this.sleepTimeoutMs = options.sleepTimeoutMs ?? 3500;
+    this.sleepGraceMs = options.sleepGraceMs ?? 900;
+  }
+
+  touch(ws: VoiceClient): void {
+    ws.data.lastActiveSeq = ++this.activitySeq;
+  }
+
+  addClient(ws: VoiceClient): void {
+    this.touch(ws);
+    this.clients.add(ws);
+  }
+
+  removeClient(ws: VoiceClient): void {
+    this.clearTimers(ws);
+    ws.data.liveGen += 1;
+    ws.data.connecting = false;
+    ws.data.activeToolCount = 0;
+    if (ws.data.bridge) {
+      const old = ws.data.bridge;
+      ws.data.bridge = null;
+      old.close();
+    }
+    if (this.clients.delete(ws)) {
+      addUsage(this.archivedUsage, ws.data.usageTracker.snapshot());
+    }
+  }
+
+  send(ws: VoiceClient, payload: ServerMessage): void {
+    try {
+      ws.send(JSON.stringify(payload));
+    } catch {
+      // socket closing
+    }
+  }
+
+  broadcast(payload: ServerMessage): void {
+    const raw = JSON.stringify(payload);
+    for (const ws of this.clients) {
+      try {
+        ws.send(raw);
+      } catch {
+        // ignore dropped client
+      }
+    }
+  }
+
+  broadcastPendingCount(): void {
+    this.broadcast({ type: "pending_briefs", count: this.pendingBriefs.size() });
+  }
+
+  clearTimers(ws: VoiceClient): void {
+    if (ws.data.cooldownTimer) {
+      clearTimeout(ws.data.cooldownTimer);
+      ws.data.cooldownTimer = null;
+    }
+    ws.data.cooldownEndsAt = null;
+    if (ws.data.sleepTimer) {
+      clearTimeout(ws.data.sleepTimer);
+      ws.data.sleepTimer = null;
+    }
+    ws.data.sleepPending = false;
+  }
+
+  cancelIdleTimers(ws: VoiceClient): void {
+    if (ws.data.sleepTimer) {
+      clearTimeout(ws.data.sleepTimer);
+      ws.data.sleepTimer = null;
+    }
+    ws.data.sleepPending = false;
+    if (ws.data.cooldownTimer) {
+      clearTimeout(ws.data.cooldownTimer);
+      ws.data.cooldownTimer = null;
+    }
+    ws.data.cooldownEndsAt = null;
+    if (ws.data.voiceMode === "cooldown") {
+      ws.data.voiceMode = "active";
+      this.send(ws, { type: "voice_state", state: "active", cooldownEndsAt: null, cooldownMs: null });
+    }
+  }
+
+  enterStandby(ws: VoiceClient, reason?: string): void {
+    this.clearTimers(ws);
+    ws.data.activeToolCount = 0;
+    ws.data.connecting = false;
+    ws.data.liveGen += 1;
+    if (ws.data.bridge) {
+      const saved = ws.data.bridge.getResumptionState();
+      if (saved) ws.data.resumption = saved;
+      const old = ws.data.bridge;
+      ws.data.bridge = null;
+      old.close();
+    }
+    const nextMode: VoiceMode = ws.data.armed ? "standby" : "idle";
+    ws.data.voiceMode = nextMode;
+    this.send(ws, { type: "voice_state", state: nextMode, cooldownEndsAt: null, cooldownMs: null, reason });
+  }
+
+  startCooldown(ws: VoiceClient): void {
+    if (this.cooldownSec <= 0) return;
+    if (!ws.data.bridge?.isOpen() || ws.data.activeToolCount > 0) return;
+    if (ws.data.cooldownTimer) clearTimeout(ws.data.cooldownTimer);
+    const cooldownMs = this.cooldownSec * 1000;
+    const endsAt = Date.now() + cooldownMs;
+    const gen = ws.data.liveGen;
+    ws.data.voiceMode = "cooldown";
+    ws.data.cooldownEndsAt = endsAt;
+    this.send(ws, { type: "voice_state", state: "cooldown", cooldownEndsAt: endsAt, cooldownMs });
+    ws.data.cooldownTimer = setTimeout(() => {
+      if (ws.data.liveGen !== gen) return;
+      ws.data.cooldownTimer = null;
+      ws.data.cooldownEndsAt = null;
+      console.log("[whistle] cooldown expired -> entering zero-cost standby");
+      this.enterStandby(ws, "cooldown_expired");
+    }, cooldownMs);
+  }
+
+  private flushPendingBriefs(ws: VoiceClient, bridge: LiveBridgeLike): void {
+    if (!bridge.isOpen()) return;
+    const queued = this.pendingBriefs.drain();
+    if (queued.length === 0) return;
+    this.broadcastPendingCount();
+    try {
+      const sent = bridge.announceBriefs(queued);
+      if (!sent) {
+        this.pendingBriefs.requeueIfAbsent(queued);
+        this.broadcastPendingCount();
+      }
+    } catch {
+      this.pendingBriefs.requeueIfAbsent(queued);
+      this.broadcastPendingCount();
+    }
+  }
+
+  private handleBridgeEvent(ws: VoiceClient, bridge: LiveBridgeLike, gen: number, event: LiveOutboundEvent): void {
+    if (ws.data.liveGen !== gen || ws.data.bridge !== bridge || !this.clients.has(ws)) {
+      return;
+    }
+
+    if (event.type === "tool_call") {
+      if (event.status === "running") {
+        ws.data.activeToolCount += 1;
+        if (event.name !== "sleep_companion") {
+          this.cancelIdleTimers(ws);
+        }
+      } else {
+        ws.data.activeToolCount = Math.max(0, ws.data.activeToolCount - 1);
+      }
+    } else if (event.type === "sleep_requested") {
+      ws.data.sleepPending = true;
+      if (ws.data.sleepTimer) clearTimeout(ws.data.sleepTimer);
+      ws.data.sleepTimer = setTimeout(() => {
+        if (ws.data.liveGen === gen && ws.data.sleepPending) {
+          console.log(`[whistle] sleep_companion timeout -> entering standby`);
+          this.enterStandby(ws, event.reason ?? "sleep_tool");
+        }
+      }, this.sleepTimeoutMs);
+    } else if (event.type === "turn_complete") {
+      if (event.interactionStatus === "IN_PROGRESS") {
+        // Model is still performing background reasoning; keep session active.
+      } else if (ws.data.sleepPending) {
+        // Brief grace period so final audio chunks finish playing on the client.
+        if (ws.data.sleepTimer) clearTimeout(ws.data.sleepTimer);
+        ws.data.sleepTimer = setTimeout(() => {
+          if (ws.data.liveGen === gen && ws.data.sleepPending) {
+            this.enterStandby(ws, "sleep_tool");
+          }
+        }, this.sleepGraceMs);
+      } else {
+        this.startCooldown(ws);
+      }
+    } else if (event.type === "interrupted" || (event.type === "transcript" && event.role === "user")) {
+      this.cancelIdleTimers(ws);
+    } else if (event.type === "live_closed") {
+      this.clearTimers(ws);
+      ws.data.bridge = null;
+      ws.data.connecting = false;
+      ws.data.activeToolCount = 0;
+      ws.data.voiceMode = ws.data.armed ? "standby" : "idle";
+      this.send(ws, event);
+      this.send(ws, {
+        type: "voice_state",
+        state: ws.data.voiceMode,
+        cooldownEndsAt: null,
+        cooldownMs: null,
+        reason: event.reason,
+      });
+      return;
+    }
+
+    this.send(ws, event);
+  }
+
+  async openLiveForClient(ws: VoiceClient): Promise<void> {
+    if (!this.createBridge) {
+      this.send(ws, { type: "error", message: "GEMINI_API_KEY is not set in .env" });
+      return;
+    }
+    if (!this.clients.has(ws)) return;
+    ws.data.armed = true;
+    this.clearTimers(ws);
+
+    if (ws.data.bridge?.isOpen()) {
+      ws.data.voiceMode = "active";
+      this.send(ws, { type: "voice_state", state: "active", cooldownEndsAt: null, cooldownMs: null });
+      this.flushPendingBriefs(ws, ws.data.bridge);
+      return;
+    }
+
+    if (ws.data.connecting) return;
+    ws.data.connecting = true;
+    const gen = ++ws.data.liveGen;
+
+    const bridge = this.createBridge(
+      (event) => {
+        this.handleBridgeEvent(ws, bridge, gen, event);
+      },
+      {
+        pace: ws.data.pace,
+        resumption: ws.data.resumption,
+        usageTracker: ws.data.usageTracker,
+        onResumptionUpdate: (state) => {
+          if (ws.data.liveGen !== gen || ws.data.bridge !== bridge) return;
+          ws.data.resumption = state;
+        },
+        onReconnected: () => {
+          if (ws.data.liveGen !== gen || ws.data.bridge !== bridge || !this.clients.has(ws)) return;
+          if (this.pendingBriefs.size() > 0 && bridge.isOpen()) {
+            this.cancelIdleTimers(ws);
+            this.flushPendingBriefs(ws, bridge);
+          }
+        },
+      },
+    );
+
+    ws.data.bridge = bridge;
+    try {
+      await bridge.connect();
+      if (ws.data.liveGen !== gen || ws.data.bridge !== bridge || !this.clients.has(ws) || !bridge.isOpen()) {
+        return;
+      }
+      ws.data.connecting = false;
+      ws.data.voiceMode = "active";
+      this.send(ws, { type: "voice_state", state: "active", cooldownEndsAt: null, cooldownMs: null });
+      this.send(ws, { type: "usage", usage: ws.data.usageTracker.snapshot() });
+      this.flushPendingBriefs(ws, bridge);
+    } catch (err) {
+      if (ws.data.liveGen !== gen || ws.data.bridge !== bridge) {
+        return;
+      }
+      ws.data.bridge = null;
+      ws.data.connecting = false;
+      ws.data.voiceMode = ws.data.armed ? "standby" : "idle";
+      this.send(ws, { type: "error", message: err instanceof Error ? err.message : String(err) });
+      this.send(ws, {
+        type: "voice_state",
+        state: ws.data.voiceMode,
+        cooldownEndsAt: null,
+        cooldownMs: null,
+        reason: "connect_failed",
+      });
+    }
+  }
+
+  deliverBrief(brief: AgentBrief): void {
+    this.broadcast({ type: "brief", brief });
+
+    const target = selectBriefDeliveryTarget(this.clients);
+    if (target.kind === "open") {
+      this.cancelIdleTimers(target.client);
+      try {
+        const sent = target.client.data.bridge!.announceBrief(brief);
+        if (sent) return;
+      } catch {
+        // Fall through to queue if send fails on closing socket.
+      }
+    }
+
+    this.pendingBriefs.enqueue(brief);
+    this.broadcastPendingCount();
+
+    if (target.kind === "connecting") {
+      return;
+    }
+
+    if (target.kind === "standby") {
+      this.send(target.client, { type: "wake_call", reason: "agent_brief", briefLabel: brief.label });
+      void this.openLiveForClient(target.client);
+      return;
+    }
+
+    console.log(
+      `[whistle] no active/standby client — queued brief for ${brief.paneId} (pending=${this.pendingBriefs.size()})`,
+    );
+  }
+
+  dispatchRemoteCommand(action: "toggle" | "start" | "stop"): { ok: boolean; targeted: number } {
+    if (this.clients.size === 0) {
+      return { ok: false, targeted: 0 };
+    }
+    const targets = selectRemoteCommandTargets(this.clients, action);
+    for (const ws of targets) {
+      this.send(ws, { type: "remote_command", action });
+    }
+    return { ok: true, targeted: targets.length };
+  }
+
+  handleAudio(ws: VoiceClient, data: string, speech?: boolean): void {
+    if (speech !== false) {
+      this.touch(ws);
+      this.cancelIdleTimers(ws);
+    }
+    ws.data.bridge?.pushAudio(data);
+  }
+
+  handleText(ws: VoiceClient, text: string): void {
+    this.touch(ws);
+    this.cancelIdleTimers(ws);
+    ws.data.bridge?.sendText(text);
+  }
+
+  getAggregatedUsage(): UsageSnapshot {
+    const total: UsageSnapshot = { ...this.archivedUsage };
+    for (const ws of this.clients) {
+      addUsage(total, ws.data.usageTracker.snapshot());
+    }
+    return total;
+  }
+}
 
 export function startServer(config: WhistleConfig) {
   const ai = config.geminiApiKey
@@ -147,7 +656,11 @@ export function startServer(config: WhistleConfig) {
   const herdr = createRuntime(config);
   const briefGate = new BriefGate(3000);
   const pendingBriefs = new PendingBriefQueue(20);
-  const clients = new Set<ServerWebSocket<ClientSocketData>>();
+  const hub = new VoiceCoordinator({
+    cooldownSec: config.cooldownSec,
+    pendingBriefs,
+    createBridge: ai ? (emit, options) => new LiveBridge(ai, config, herdr, emit, options) : null,
+  });
   let lastHerdrError: string | undefined;
 
   const publicConfig: PublicConfig = {
@@ -160,27 +673,8 @@ export function startServer(config: WhistleConfig) {
     hasApiKey: Boolean(config.geminiApiKey),
   };
 
-  const send = (ws: ServerWebSocket<ClientSocketData>, payload: ServerMessage) => {
-    try {
-      ws.send(JSON.stringify(payload));
-    } catch {
-      // socket closing
-    }
-  };
-
-  const broadcast = (payload: ServerMessage) => {
-    const raw = JSON.stringify(payload);
-    for (const ws of clients) {
-      try {
-        ws.send(raw);
-      } catch {
-        // ignore dropped client
-      }
-    }
-  };
-
   const broadcastStatus = () => {
-    broadcast({
+    hub.broadcast({
       type: "status",
       herdrConnected: herdr.isConnected(),
       herdrError: lastHerdrError,
@@ -192,167 +686,8 @@ export function startServer(config: WhistleConfig) {
   };
 
   const broadcastBriefState = () => {
-    broadcast({ type: "brief_state", busyPanes: briefGate.busyPanes() });
+    hub.broadcast({ type: "brief_state", busyPanes: briefGate.busyPanes() });
   };
-
-  const broadcastPendingCount = () => {
-    broadcast({ type: "pending_briefs", count: pendingBriefs.size() });
-  };
-
-  const clearTimers = (ws: ServerWebSocket<ClientSocketData>) => {
-    if (ws.data.cooldownTimer) {
-      clearTimeout(ws.data.cooldownTimer);
-      ws.data.cooldownTimer = null;
-    }
-    ws.data.cooldownEndsAt = null;
-    if (ws.data.sleepTimer) {
-      clearTimeout(ws.data.sleepTimer);
-      ws.data.sleepTimer = null;
-    }
-    ws.data.sleepPending = false;
-  };
-
-  const cancelCooldown = (ws: ServerWebSocket<ClientSocketData>) => {
-    if (ws.data.cooldownTimer) {
-      clearTimeout(ws.data.cooldownTimer);
-      ws.data.cooldownTimer = null;
-    }
-    ws.data.cooldownEndsAt = null;
-    if (ws.data.voiceMode === "cooldown") {
-      ws.data.voiceMode = "active";
-      send(ws, { type: "voice_state", state: "active" });
-    }
-  };
-
-  const enterStandby = (ws: ServerWebSocket<ClientSocketData>, reason?: string) => {
-    clearTimers(ws);
-    ws.data.activeToolCount = 0;
-    ws.data.connecting = false;
-    if (ws.data.bridge) {
-      const saved = ws.data.bridge.getResumptionState();
-      if (saved) ws.data.resumption = saved;
-      ws.data.bridge.close();
-      ws.data.bridge = null;
-    }
-    const nextMode: VoiceMode = ws.data.armed ? "standby" : "idle";
-    ws.data.voiceMode = nextMode;
-    send(ws, { type: "voice_state", state: nextMode, cooldownEndsAt: null, reason });
-  };
-
-  const startCooldown = (ws: ServerWebSocket<ClientSocketData>) => {
-    if (config.cooldownSec <= 0) return;
-    if (!ws.data.bridge?.isOpen() || ws.data.activeToolCount > 0) return;
-    if (ws.data.cooldownTimer) clearTimeout(ws.data.cooldownTimer);
-    const endsAt = Date.now() + config.cooldownSec * 1000;
-    ws.data.voiceMode = "cooldown";
-    ws.data.cooldownEndsAt = endsAt;
-    send(ws, { type: "voice_state", state: "cooldown", cooldownEndsAt: endsAt });
-    ws.data.cooldownTimer = setTimeout(() => {
-      ws.data.cooldownTimer = null;
-      ws.data.cooldownEndsAt = null;
-      console.log("[whistle] cooldown expired -> entering zero-cost standby");
-      enterStandby(ws, "cooldown_expired");
-    }, config.cooldownSec * 1000);
-  };
-
-  async function openLiveForClient(
-    ws: ServerWebSocket<ClientSocketData>,
-    briefsToAnnounce: AgentBrief[] = [],
-  ): Promise<void> {
-    if (!ai) {
-      send(ws, { type: "error", message: "GEMINI_API_KEY is not set in .env" });
-      return;
-    }
-    ws.data.armed = true;
-    clearTimers(ws);
-
-    if (ws.data.bridge?.isOpen()) {
-      ws.data.voiceMode = "active";
-      send(ws, { type: "voice_state", state: "active" });
-      for (const b of briefsToAnnounce) ws.data.bridge.announceBrief(b);
-      return;
-    }
-
-    if (ws.data.connecting) return;
-    ws.data.connecting = true;
-
-    const bridge = new LiveBridge(
-      ai,
-      config,
-      herdr,
-      (event) => {
-        if (event.type === "tool_call") {
-          if (event.status === "running") {
-            ws.data.activeToolCount += 1;
-            cancelCooldown(ws);
-          } else {
-            ws.data.activeToolCount = Math.max(0, ws.data.activeToolCount - 1);
-          }
-        } else if (event.type === "sleep_requested") {
-          ws.data.sleepPending = true;
-          if (ws.data.sleepTimer) clearTimeout(ws.data.sleepTimer);
-          ws.data.sleepTimer = setTimeout(() => {
-            if (ws.data.sleepPending) {
-              console.log(`[whistle] sleep_companion timeout -> entering standby`);
-              enterStandby(ws, event.reason ?? "sleep_tool");
-            }
-          }, 3500);
-        } else if (event.type === "turn_complete") {
-          if (ws.data.sleepPending) {
-            // Brief grace period so final audio chunks finish playing on the client.
-            if (ws.data.sleepTimer) clearTimeout(ws.data.sleepTimer);
-            ws.data.sleepTimer = setTimeout(() => {
-              enterStandby(ws, "sleep_tool");
-            }, 900);
-          } else {
-            startCooldown(ws);
-          }
-        } else if (event.type === "interrupted" || (event.type === "transcript" && event.role === "user")) {
-          cancelCooldown(ws);
-        } else if (event.type === "live_closed") {
-          clearTimers(ws);
-          ws.data.bridge = null;
-          ws.data.connecting = false;
-          ws.data.activeToolCount = 0;
-          ws.data.voiceMode = ws.data.armed ? "standby" : "idle";
-          send(ws, event);
-          send(ws, { type: "voice_state", state: ws.data.voiceMode, reason: event.reason });
-          return;
-        }
-        send(ws, event);
-      },
-      {
-        pace: ws.data.pace,
-        resumption: ws.data.resumption,
-        usageTracker: ws.data.usageTracker,
-        onResumptionUpdate: (state) => {
-          ws.data.resumption = state;
-        },
-      },
-    );
-
-    ws.data.bridge = bridge;
-    try {
-      await bridge.connect();
-      ws.data.connecting = false;
-      ws.data.voiceMode = "active";
-      send(ws, { type: "voice_state", state: "active" });
-      send(ws, { type: "usage", usage: ws.data.usageTracker.snapshot() });
-
-      const queued = pendingBriefs.drain();
-      if (queued.length > 0) broadcastPendingCount();
-      const allToAnnounce = [...queued, ...briefsToAnnounce];
-      for (const b of allToAnnounce) {
-        bridge.announceBrief(b);
-      }
-    } catch (err) {
-      ws.data.bridge = null;
-      ws.data.connecting = false;
-      ws.data.voiceMode = ws.data.armed ? "standby" : "idle";
-      send(ws, { type: "error", message: err instanceof Error ? err.message : String(err) });
-      send(ws, { type: "voice_state", state: ws.data.voiceMode, reason: "connect_failed" });
-    }
-  }
 
   async function briefAndAnnounce(agent: HerdrAgent, reason: "done" | "blocked"): Promise<AgentBrief | null> {
     if (!ai) {
@@ -365,74 +700,12 @@ export function startServer(config: WhistleConfig) {
     try {
       const raw = await herdr.readAgent(agent.pane_id, 180);
       const brief = await summarizeAgentOutput(ai, config, agent, reason, raw);
-      broadcast({ type: "brief", brief });
-
-      let delivered = false;
-      for (const ws of clients) {
-        if (ws.data.bridge?.isOpen()) {
-          cancelCooldown(ws);
-          ws.data.bridge.announceBrief(brief);
-          delivered = true;
-        }
-      }
-
-      if (!delivered) {
-        // Auto-wake any client armed in zero-cost standby.
-        for (const ws of clients) {
-          if (ws.data.armed && ws.data.voiceMode === "standby" && !ws.data.connecting) {
-            send(ws, { type: "wake_call", reason: "agent_brief", briefLabel: brief.label });
-            void openLiveForClient(ws, [brief]);
-            delivered = true;
-          }
-        }
-      }
-
-      if (!delivered) {
-        pendingBriefs.enqueue(brief);
-        broadcastPendingCount();
-        console.log(`[whistle] no active/standby client — queued brief for ${brief.paneId} (pending=${pendingBriefs.size()})`);
-      }
-
+      hub.deliverBrief(brief);
       return brief;
     } finally {
       briefGate.release(agent.pane_id);
       broadcastBriefState();
     }
-  }
-
-  function getAggregatedUsage(): UsageSnapshot {
-    let audioInputTokens = 0;
-    let textInputTokens = 0;
-    let mediaInputTokens = 0;
-    let audioOutputTokens = 0;
-    let textOutputTokens = 0;
-    let thinkingTokens = 0;
-    let totalTokens = 0;
-    let turns = 0;
-    let estimatedCostUsd = 0;
-    for (const ws of clients) {
-      const s = ws.data.usageTracker.snapshot();
-      audioInputTokens += s.audioInputTokens;
-      textInputTokens += s.textInputTokens;
-      mediaInputTokens += s.mediaInputTokens;
-      audioOutputTokens += s.audioOutputTokens;
-      textOutputTokens += s.textOutputTokens;
-      thinkingTokens += s.thinkingTokens;
-      totalTokens += s.totalTokens;
-      turns += s.turns;
-      estimatedCostUsd += s.estimatedCostUsd;
-    }
-    return {
-      audioInputTokens,
-      textInputTokens,
-      mediaInputTokens,
-      audioOutputTokens,
-      textOutputTokens,
-      thinkingTokens,
-      totalTokens,
-      turns,
-      estimatedCostUsd,
-    };
   }
 
   herdr.start({
@@ -444,7 +717,7 @@ export function startServer(config: WhistleConfig) {
     },
     onAgentsChange: (agents) => {
       broadcastStatus();
-      for (const ws of clients) {
+      for (const ws of hub.clients) {
         ws.data.bridge?.updateRoster(agents);
       }
     },
@@ -468,20 +741,7 @@ export function startServer(config: WhistleConfig) {
       if (url.pathname === "/ws") {
         if (
           srv.upgrade(req, {
-            data: {
-              bridge: null,
-              connecting: false,
-              pace: config.speechPace,
-              voiceMode: "idle",
-              armed: false,
-              resumption: null,
-              usageTracker: new UsageTracker(),
-              cooldownTimer: null,
-              cooldownEndsAt: null,
-              sleepPending: false,
-              sleepTimer: null,
-              activeToolCount: 0,
-            },
+            data: createClientSocketData(config.speechPace),
           })
         ) {
           return undefined;
@@ -489,23 +749,23 @@ export function startServer(config: WhistleConfig) {
         return new Response("WebSocket upgrade failed", { status: 400 });
       }
 
-      if (url.pathname === "/api/health") {
+      if (req.method === "GET" && url.pathname === "/api/health") {
         return Response.json({
           ok: true,
           herdrConnected: herdr.isConnected(),
           herdrSocket: config.herdrSocket,
           agents: herdr.getCachedAgents().length,
-          clients: clients.size,
+          clients: hub.clients.size,
           pendingBriefs: pendingBriefs.size(),
           ...publicConfig,
         });
       }
 
-      if (url.pathname === "/api/usage") {
-        return Response.json({ clients: clients.size, usage: getAggregatedUsage() });
+      if (req.method === "GET" && url.pathname === "/api/usage") {
+        return Response.json({ clients: hub.clients.size, usage: hub.getAggregatedUsage() });
       }
 
-      if (url.pathname === "/api/agents") {
+      if (req.method === "GET" && url.pathname === "/api/agents") {
         try {
           const agents = herdr.isConnected() ? await herdr.listAgents() : [];
           return Response.json({ connected: herdr.isConnected(), agents });
@@ -525,14 +785,14 @@ export function startServer(config: WhistleConfig) {
             : url.pathname === "/api/voice/stop"
               ? "stop"
               : "toggle";
-        if (clients.size === 0) {
+        const result = hub.dispatchRemoteCommand(action);
+        if (!result.ok) {
           return Response.json(
             { ok: false, action, clients: 0, error: "No whistle browser tab is currently connected." },
             { status: 409 },
           );
         }
-        broadcast({ type: "remote_command", action });
-        return Response.json({ ok: true, action, clients: clients.size });
+        return Response.json({ ok: true, action, clients: hub.clients.size, targeted: result.targeted });
       }
 
       const briefMatch = /^\/api\/agents\/([^/]+)\/brief$/.exec(url.pathname);
@@ -560,8 +820,8 @@ export function startServer(config: WhistleConfig) {
     },
     websocket: {
       open(ws) {
-        clients.add(ws);
-        send(ws, {
+        hub.addClient(ws);
+        hub.send(ws, {
           type: "status",
           herdrConnected: herdr.isConnected(),
           herdrError: lastHerdrError,
@@ -570,8 +830,8 @@ export function startServer(config: WhistleConfig) {
           pendingBriefs: pendingBriefs.size(),
           config: publicConfig,
         });
-        send(ws, { type: "voice_state", state: ws.data.voiceMode });
-        send(ws, { type: "usage", usage: ws.data.usageTracker.snapshot() });
+        hub.send(ws, { type: "voice_state", state: ws.data.voiceMode });
+        hub.send(ws, { type: "usage", usage: ws.data.usageTracker.snapshot() });
       },
       async message(ws, raw) {
         let msg: ClientMessage;
@@ -582,45 +842,49 @@ export function startServer(config: WhistleConfig) {
         }
 
         if (msg.type === "arm_standby") {
+          hub.touch(ws);
           if (msg.pace) ws.data.pace = parseSpeechPace(msg.pace, ws.data.pace);
           ws.data.armed = true;
           if (pendingBriefs.size() > 0) {
-            send(ws, { type: "wake_call", reason: "agent_brief" });
-            await openLiveForClient(ws);
+            hub.send(ws, { type: "wake_call", reason: "agent_brief" });
+            await hub.openLiveForClient(ws);
           } else {
-            enterStandby(ws, "armed");
+            hub.enterStandby(ws, "armed");
           }
           return;
         }
 
         if (msg.type === "disarm" || msg.type === "stop_call") {
+          hub.touch(ws);
           ws.data.armed = false;
-          enterStandby(ws, "user_stopped");
-          send(ws, { type: "live_closed", reason: "user_stopped" });
+          hub.enterStandby(ws, "user_stopped");
+          hub.send(ws, { type: "live_closed", reason: "user_stopped" });
           return;
         }
 
         if (msg.type === "enter_standby") {
+          hub.touch(ws);
           ws.data.armed = true;
-          enterStandby(ws, msg.reason ?? "user_standby");
+          hub.enterStandby(ws, msg.reason ?? "user_standby");
           return;
         }
 
         if (msg.type === "start_call") {
+          hub.touch(ws);
           if (msg.pace) ws.data.pace = parseSpeechPace(msg.pace, ws.data.pace);
-          await openLiveForClient(ws);
+          await hub.openLiveForClient(ws);
           return;
         }
 
         if (msg.type === "set_pace") {
+          hub.touch(ws);
           ws.data.pace = parseSpeechPace(msg.pace, ws.data.pace);
           ws.data.bridge?.setPace(ws.data.pace);
           return;
         }
 
         if (msg.type === "audio") {
-          cancelCooldown(ws);
-          ws.data.bridge?.pushAudio(msg.data);
+          hub.handleAudio(ws, msg.data, msg.speech);
           return;
         }
 
@@ -630,38 +894,34 @@ export function startServer(config: WhistleConfig) {
         }
 
         if (msg.type === "text") {
-          cancelCooldown(ws);
-          ws.data.bridge?.sendText(msg.text);
+          hub.handleText(ws, msg.text);
           return;
         }
 
         if (msg.type === "brief_agent") {
+          hub.touch(ws);
           const agent = herdr.getAgent(msg.paneId);
           if (!agent) {
-            send(ws, { type: "error", message: `Agent not found: ${msg.paneId}` });
+            hub.send(ws, { type: "error", message: `Agent not found: ${msg.paneId}` });
             return;
           }
           try {
             await briefAndAnnounce(agent, agent.agent_status === "blocked" ? "blocked" : "done");
           } catch (err) {
-            send(ws, { type: "error", message: err instanceof Error ? err.message : String(err) });
+            hub.send(ws, { type: "error", message: err instanceof Error ? err.message : String(err) });
           }
         }
       },
       close(ws) {
-        clearTimers(ws);
-        ws.data.bridge?.close();
-        ws.data.bridge = null;
-        clients.delete(ws);
+        hub.removeClient(ws);
       },
     },
   });
 
   const stop = () => {
-    for (const ws of clients) {
-      clearTimers(ws);
-      ws.data.bridge?.close();
-      ws.close();
+    for (const ws of [...hub.clients]) {
+      hub.removeClient(ws);
+      (ws as ServerWebSocket<ClientSocketData>).close();
     }
     herdr.stop();
     server.stop(true);

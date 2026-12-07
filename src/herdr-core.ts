@@ -81,6 +81,119 @@ export function mapHcTerminal(row: HcTerminalRow): HerdrAgent {
   };
 }
 
+export interface ParsedHcEvent {
+  kind: string;
+  isHeartbeat: boolean;
+  seq: number | null;
+  terminal: string | null;
+  state: string | null;
+  summary: string;
+}
+
+function asRecord(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+function asString(v: unknown): string | null {
+  return typeof v === "string" && v.trim().length > 0 ? v.trim() : null;
+}
+
+export function parseHcEventLine(line: string): ParsedHcEvent {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(line);
+  } catch {
+    return {
+      kind: "raw",
+      isHeartbeat: false,
+      seq: null,
+      terminal: null,
+      state: null,
+      summary: `non-json (${line.length} bytes)`,
+    };
+  }
+
+  const obj = asRecord(raw);
+  if (!obj) {
+    return {
+      kind: "raw",
+      isHeartbeat: false,
+      seq: null,
+      terminal: null,
+      state: null,
+      summary: `non-object (${line.length} bytes)`,
+    };
+  }
+
+  const params = asRecord(obj["params"]);
+  const data = asRecord(params?.["data"] ?? obj["data"]);
+  const rawKind =
+    asString(obj["method"]) ??
+    asString(obj["event"]) ??
+    asString(obj["type"]) ??
+    asString(params?.["type"]) ??
+    asString(params?.["kind"]) ??
+    "unknown";
+  const kind = rawKind.toLowerCase();
+  const isHeartbeat =
+    kind === "heartbeat" ||
+    asString(obj["type"])?.toLowerCase() === "heartbeat" ||
+    asString(params?.["type"])?.toLowerCase() === "heartbeat";
+
+  const seqVal = obj["seq"] ?? params?.["seq"];
+  const seq = typeof seqVal === "number" && Number.isFinite(seqVal) ? seqVal : null;
+
+  const terminal =
+    asString(params?.["terminal"]) ??
+    asString(obj["terminal"]) ??
+    asString(params?.["address"]) ??
+    asString(obj["address"]) ??
+    asString(params?.["pane_id"]) ??
+    asString(obj["pane_id"]);
+
+  const statusObj = asRecord(data?.["status"] ?? params?.["status"] ?? obj["status"]);
+  const state =
+    asString(statusObj?.["state"]) ??
+    asString(statusObj?.["status"]) ??
+    asString(data?.["status"]) ??
+    asString(params?.["status"]) ??
+    asString(obj["status"]);
+
+  const parts = [`kind=${kind}`];
+  if (seq !== null) parts.push(`seq=${seq}`);
+  if (terminal) parts.push(`terminal=${terminal}`);
+  if (state) parts.push(`state=${state}`);
+
+  return {
+    kind,
+    isHeartbeat,
+    seq,
+    terminal,
+    state,
+    summary: parts.join(" "),
+  };
+}
+
+export function haveAgentsChanged(prev: ReadonlyMap<string, HerdrAgent>, next: HerdrAgent[]): boolean {
+  if (prev.size !== next.length) return true;
+  for (const a of next) {
+    const p = prev.get(a.pane_id);
+    if (!p) return true;
+    if (
+      p.agent_status !== a.agent_status ||
+      p.completion_seq !== a.completion_seq ||
+      p.name !== a.name ||
+      p.title !== a.title ||
+      p.cwd !== a.cwd ||
+      p.agent !== a.agent ||
+      p.display_agent !== a.display_agent
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function resolveHcBin(env: Record<string, string | undefined> = process.env): string | null {
   const explicit = env["WHISTLE_HC_BIN"]?.trim() || env["OVIS_HC_BIN"]?.trim();
   if (explicit) return explicit;
@@ -114,6 +227,7 @@ export class HerdrCoreClient implements AgentRuntime {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private syncInFlight = false;
   private syncQueued = false;
+  private seeded = false;
   private stopped = false;
   private connected = false;
   private listeners: HerdrListeners = {};
@@ -247,16 +361,22 @@ export class HerdrCoreClient implements AgentRuntime {
   private async connectEvents(): Promise<void> {
     if (this.stopped) return;
     try {
+      const prevAgents = new Map(this.agents);
       const initial = await this.listAgents();
       if (this.stopped) return;
-      this.tracker.seed(initial);
       this.setConnected(true);
-      this.listeners.onAgentsChange?.(initial);
-      console.log(
-        `[whistle:hc] seeded ${initial.length} agent(s): ${
-          initial.map((a) => `${a.pane_id}:${a.agent_status}(turn=${a.completion_seq ?? "-"})`).join(", ") || "none"
-        }`,
-      );
+      if (!this.seeded) {
+        this.tracker.seed(initial);
+        this.seeded = true;
+        this.listeners.onAgentsChange?.(initial);
+        console.log(
+          `[whistle:hc] seeded ${initial.length} agent(s): ${
+            initial.map((a) => `${a.pane_id}:${a.agent_status}(turn=${a.completion_seq ?? "-"})`).join(", ") || "none"
+          }`,
+        );
+      } else {
+        this.reconcileAgents(prevAgents, initial, "reconnect");
+      }
       this.startPoll();
     } catch (err) {
       if (this.stopped) return;
@@ -286,8 +406,7 @@ export class HerdrCoreClient implements AgentRuntime {
       if (this.stopped) return;
       const errText = await new Response(proc.stderr).text().catch(() => "");
       console.warn(`[whistle:hc] hc events exited (code=${code})${errText.trim() ? `: ${errText.trim()}` : ""}`);
-      this.stopPoll();
-      this.setConnected(false, errText.trim() || `hc events exited (${code})`);
+      // Keep fallback poll running while scheduling event-stream reconnect so transitions aren't missed.
       this.scheduleReconnect();
     });
   }
@@ -305,16 +424,53 @@ export class HerdrCoreClient implements AgentRuntime {
         buffer = lines.pop() ?? "";
         const nonEmpty = lines.map((l) => l.trim()).filter((l) => l.length > 0);
         if (nonEmpty.length > 0) {
+          let shouldSync = false;
           for (const line of nonEmpty) {
-            console.log(`[whistle:hc] event: ${line.length > 200 ? `${line.slice(0, 200)}…` : line}`);
+            const parsed = parseHcEventLine(line);
+            if (parsed.isHeartbeat) continue;
+            console.log(`[whistle:hc] event: ${parsed.summary}`);
+            shouldSync = true;
           }
-          this.scheduleSync("event");
+          if (shouldSync) {
+            this.scheduleSync("event");
+          }
         }
       }
     } catch {
       // process closed; exited handler triggers reconnect
     } finally {
       reader.releaseLock();
+    }
+  }
+
+  private reconcileAgents(
+    prevAgents: ReadonlyMap<string, HerdrAgent>,
+    list: HerdrAgent[],
+    source: "event" | "poll" | "reconnect",
+  ): void {
+    const pruned = this.tracker.prune(list.map((a) => a.pane_id));
+    let changed = pruned > 0 || haveAgentsChanged(prevAgents, list);
+
+    for (const agent of list) {
+      const prev = this.tracker.getTracked(agent.pane_id);
+      const reason = this.tracker.observe(agent);
+      const statusChanged = !prev || prev.status !== agent.agent_status || prev.completionSeq !== agent.completion_seq;
+      if (statusChanged) {
+        changed = true;
+        console.log(
+          `[whistle:hc] ${source} ${agent.pane_id} (${agentLabel(agent)}): ` +
+            `${prev ? `${prev.status}(turn=${prev.completionSeq ?? "-"})` : "new"} -> ` +
+            `${agent.agent_status}(turn=${agent.completion_seq ?? "-"})` +
+            `${reason ? ` => READY(${reason})` : ""}`,
+        );
+      }
+      if (reason) {
+        this.listeners.onAgentReady?.({ agent, reason });
+      }
+    }
+
+    if (changed) {
+      this.listeners.onAgentsChange?.(list);
     }
   }
 
@@ -326,6 +482,7 @@ export class HerdrCoreClient implements AgentRuntime {
     }
     this.syncInFlight = true;
     try {
+      const prevAgents = new Map(this.agents);
       let list: HerdrAgent[];
       try {
         list = await this.listAgents();
@@ -334,30 +491,7 @@ export class HerdrCoreClient implements AgentRuntime {
         return;
       }
 
-      this.tracker.prune(list.map((a) => a.pane_id));
-      let changed = false;
-
-      for (const agent of list) {
-        const prev = this.tracker.getTracked(agent.pane_id);
-        const reason = this.tracker.observe(agent);
-        const statusChanged = !prev || prev.status !== agent.agent_status || prev.completionSeq !== agent.completion_seq;
-        if (statusChanged) {
-          changed = true;
-          console.log(
-            `[whistle:hc] ${source} ${agent.pane_id} (${agentLabel(agent)}): ` +
-              `${prev ? `${prev.status}(turn=${prev.completionSeq ?? "-"})` : "new"} -> ` +
-              `${agent.agent_status}(turn=${agent.completion_seq ?? "-"})` +
-              `${reason ? ` => READY(${reason})` : ""}`,
-          );
-        }
-        if (reason) {
-          this.listeners.onAgentReady?.({ agent, reason });
-        }
-      }
-
-      if (changed || source === "event") {
-        this.listeners.onAgentsChange?.(list);
-      }
+      this.reconcileAgents(prevAgents, list, source);
     } finally {
       this.syncInFlight = false;
       if (this.syncQueued && !this.stopped) {

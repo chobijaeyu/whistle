@@ -1,6 +1,106 @@
 import { describe, expect, test } from "bun:test";
-import { MediaModality } from "@google/genai";
-import { LIVE_RATES_PER_M, UsageTracker } from "./live.ts";
+import { MediaModality, type GoogleGenAI, type LiveServerMessage, type Session } from "@google/genai";
+import { loadConfig } from "./config.ts";
+import type { AgentRuntime } from "./herdr.ts";
+import {
+  LIVE_RATES_PER_M,
+  LiveBridge,
+  UsageTracker,
+  type LiveOutboundEvent,
+  type ResumptionState,
+} from "./live.ts";
+import type { AgentBrief } from "./summarizer.ts";
+
+interface MockLiveCallbacks {
+  onmessage?: (msg: LiveServerMessage) => void;
+  onerror?: (err: ErrorEvent) => void;
+  onclose?: (ev: CloseEvent) => void;
+}
+
+interface MockSessionHandle {
+  session: Session;
+  callbacks: MockLiveCallbacks;
+  closed: boolean;
+  sentClientContent: unknown[];
+  sentToolResponses: unknown[];
+}
+
+function makeStubRuntime(): AgentRuntime {
+  return {
+    kind: "herdr-core",
+    isConnected: () => true,
+    getCachedAgents: () => [],
+    getAgent: () => undefined,
+    listAgents: async () => [],
+    readAgent: async () => "",
+    promptAgent: async () => null,
+    start: () => {},
+    stop: () => {},
+  };
+}
+
+function makeBrief(paneId: string, spoken: string): AgentBrief {
+  return {
+    paneId,
+    label: `agent (${paneId})`,
+    status: "done",
+    headline: spoken,
+    spoken,
+    decision: null,
+    model: "gemini-4-hydrogen",
+    timestamp: Date.now(),
+  };
+}
+
+function makeTestConfig() {
+  return loadConfig({ GEMINI_API_KEY: "test-key-not-real" });
+}
+
+function createMockGenAI(
+  connectImpl?: (params: { callbacks?: MockLiveCallbacks }, index: number) => Promise<MockSessionHandle>,
+) {
+  const handles: MockSessionHandle[] = [];
+  const connectCalls: Array<{ config?: Record<string, unknown> }> = [];
+
+  const createHandle = (callbacks: MockLiveCallbacks = {}): MockSessionHandle => {
+    const handle: MockSessionHandle = {
+      callbacks,
+      closed: false,
+      sentClientContent: [],
+      sentToolResponses: [],
+      session: {
+        close: () => {
+          handle.closed = true;
+        },
+        sendRealtimeInput: () => {},
+        sendClientContent: (arg: unknown) => {
+          handle.sentClientContent.push(arg);
+        },
+        sendContextUpdate: () => {},
+        sendToolResponse: (arg: unknown) => {
+          handle.sentToolResponses.push(arg);
+        },
+      } as unknown as Session,
+    };
+    return handle;
+  };
+
+  const ai = {
+    live: {
+      connect: async (params: { config?: Record<string, unknown>; callbacks?: MockLiveCallbacks }) => {
+        const idx = connectCalls.length;
+        connectCalls.push({ config: params.config });
+        const handle = connectImpl
+          ? await connectImpl(params, idx)
+          : createHandle(params.callbacks);
+        handles.push(handle);
+        return handle.session;
+      },
+    },
+  } as unknown as GoogleGenAI;
+
+  return { ai, handles, connectCalls, createHandle };
+}
 
 describe("UsageTracker", () => {
   test("accumulates modality tokens and calculates Gemini 4 Live paid-tier cost", () => {
@@ -43,5 +143,147 @@ describe("UsageTracker", () => {
     expect(snap.textInputTokens).toBe(1000);
     expect(snap.audioOutputTokens).toBe(500);
     expect(snap.totalTokens).toBe(1500);
+  });
+
+  test("preserves totalTokenCount when only total is provided", () => {
+    const tracker = new UsageTracker();
+    const snap = tracker.record({ totalTokenCount: 120 });
+    expect(snap.totalTokens).toBe(120);
+    expect(snap.estimatedCostUsd).toBe(0);
+    expect(snap.turns).toBe(1);
+  });
+});
+
+describe("LiveBridge session ownership and lifecycle", () => {
+  test("ignores late onclose and onmessage from old session after GoAway reconnect", async () => {
+    const { ai, handles, connectCalls } = createMockGenAI();
+    const events: LiveOutboundEvent[] = [];
+    let reconnectedCount = 0;
+
+    const bridge = new LiveBridge(ai, makeTestConfig(), makeStubRuntime(), (e) => events.push(e), {
+      onReconnected: () => {
+        reconnectedCount += 1;
+      },
+    });
+
+    await bridge.connect();
+    expect(bridge.isOpen()).toBe(true);
+    expect(handles.length).toBe(1);
+
+    // Receive resumption handle, then GoAway.
+    handles[0]!.callbacks.onmessage?.({
+      sessionResumptionUpdate: { newHandle: "handle-1", resumable: true },
+      goAway: { timeLeft: "5s" },
+    } as LiveServerMessage);
+
+    // Wait for async reconnect to establish session 2.
+    await Bun.sleep(10);
+    expect(connectCalls.length).toBe(2);
+    expect(handles.length).toBe(2);
+    expect(bridge.isOpen()).toBe(true);
+    expect(reconnectedCount).toBe(1);
+
+    // Late onclose and late message from old session 1 must be ignored completely.
+    handles[0]!.callbacks.onclose?.({ code: 1000, reason: "go_away_old_closed" } as CloseEvent);
+    handles[0]!.callbacks.onmessage?.({
+      serverContent: { turnComplete: true },
+    } as LiveServerMessage);
+
+    await Bun.sleep(10);
+    expect(bridge.isOpen()).toBe(true);
+    expect(connectCalls.length).toBe(2);
+    expect(events.some((e) => e.type === "live_closed")).toBe(false);
+    expect(events.some((e) => e.type === "turn_complete")).toBe(false);
+
+    // Current session 2 closing without resumption should emit live_closed.
+    bridge.close();
+    expect(bridge.isOpen()).toBe(false);
+  });
+
+  test("ignores late onclose from old session after unexpected-close seamless resume", async () => {
+    const { ai, handles, connectCalls } = createMockGenAI();
+    const events: LiveOutboundEvent[] = [];
+    const bridge = new LiveBridge(ai, makeTestConfig(), makeStubRuntime(), (e) => events.push(e), {
+      resumption: { handle: "handle-init", updatedAt: Date.now() },
+    });
+
+    await bridge.connect();
+    handles[0]!.callbacks.onclose?.({ code: 1006, reason: "network_drop" } as CloseEvent);
+
+    await Bun.sleep(10);
+    expect(connectCalls.length).toBe(2);
+    expect(bridge.isOpen()).toBe(true);
+
+    // Duplicate/late close from old session must not kill session 2.
+    handles[0]!.callbacks.onclose?.({ code: 1006, reason: "late_close" } as CloseEvent);
+    await Bun.sleep(10);
+
+    expect(bridge.isOpen()).toBe(true);
+    expect(events.some((e) => e.type === "live_closed")).toBe(false);
+    bridge.close();
+  });
+
+  test("handles onclose firing during handshake before connect resolves without ReferenceError", async () => {
+    const events: LiveOutboundEvent[] = [];
+    const resumptionUpdates: Array<ResumptionState | null> = [];
+    const { ai } = createMockGenAI(async (params) => {
+      // Simulate SDK calling onclose before rejecting connect()
+      params.callbacks?.onclose?.({ code: 1008, reason: "invalid_handle" } as CloseEvent);
+      throw new Error("Live connection closed before setup completed");
+    });
+
+    const bridge = new LiveBridge(ai, makeTestConfig(), makeStubRuntime(), (e) => events.push(e), {
+      resumption: { handle: "bad-handle", updatedAt: Date.now() },
+      onResumptionUpdate: (s) => resumptionUpdates.push(s),
+    });
+
+    await expect(bridge.connect()).rejects.toThrow("Live connection closed before setup completed");
+    expect(bridge.isOpen()).toBe(false);
+    expect(events.some((e) => e.type === "live_closed")).toBe(false);
+    // Rejected resumption handle is cleared so future connects start fresh.
+    expect(bridge.getResumptionState()).toBeNull();
+    expect(resumptionUpdates).toEqual([null]);
+  });
+
+  test("closes late session immediately if bridge.close() is called while connect() is pending", async () => {
+    let resolveConnect!: (h: MockSessionHandle) => void;
+    const events: LiveOutboundEvent[] = [];
+    const { ai, createHandle } = createMockGenAI((params) => {
+      const handle = createHandle(params.callbacks);
+      return new Promise<MockSessionHandle>((resolve) => {
+        resolveConnect = () => resolve(handle);
+      });
+    });
+
+    const bridge = new LiveBridge(ai, makeTestConfig(), makeStubRuntime(), (e) => events.push(e));
+    const connectPromise = bridge.connect();
+    bridge.close();
+    const lateHandle = createHandle();
+    resolveConnect(lateHandle);
+    await connectPromise;
+
+    expect(bridge.isOpen()).toBe(false);
+    expect(events.some((e) => e.type === "live_ready")).toBe(false);
+  });
+
+  test("batches multiple briefs into a single clientContent turn and forwards interactionStatus", async () => {
+    const { ai, handles } = createMockGenAI();
+    const events: LiveOutboundEvent[] = [];
+    const bridge = new LiveBridge(ai, makeTestConfig(), makeStubRuntime(), (e) => events.push(e));
+
+    await bridge.connect();
+    const sent = bridge.announceBriefs([makeBrief("t1", "tests passed"), makeBrief("t2", "needs approval")]);
+    expect(sent).toBe(true);
+    expect(handles[0]!.sentClientContent.length).toBe(1);
+    const payload = JSON.stringify(handles[0]!.sentClientContent[0]);
+    expect(payload).toContain("t1");
+    expect(payload).toContain("t2");
+
+    handles[0]!.callbacks.onmessage?.({
+      serverContent: { turnComplete: true, interactionStatus: "IN_PROGRESS" },
+    } as LiveServerMessage);
+
+    expect(events).toContainEqual({ type: "turn_complete", interactionStatus: "IN_PROGRESS" });
+    bridge.close();
   });
 });
