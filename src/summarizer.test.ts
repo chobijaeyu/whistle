@@ -2,7 +2,19 @@ import { describe, expect, test } from "bun:test";
 import type { GoogleGenAI } from "@google/genai";
 import type { WhistleConfig } from "./config.ts";
 import type { HerdrAgent } from "./herdr.ts";
-import { buildSummaryPrompt, cleanTranscript, formatFallbackSpoken, summarizeAgentOutput } from "./summarizer.ts";
+import {
+  MAX_SPOKEN_BRIEF_AGE_MS,
+  buildMergeBriefsPrompt,
+  buildSummaryPrompt,
+  cleanTranscript,
+  formatFallbackSpoken,
+  formatMergedBriefsFallback,
+  isBriefTooOldToSpeak,
+  mergeBriefsForSpeech,
+  sortBriefsByPriority,
+  summarizeAgentOutput,
+  type AgentBrief,
+} from "./summarizer.ts";
 
 describe("cleanTranscript", () => {
   test("strips ANSI escapes and ASCII box borders", () => {
@@ -114,5 +126,99 @@ describe("background-pending briefing output", () => {
     expect(brief.backgroundTasks).toEqual(["/tmp/x.log 新增行"]);
     expect(brief.spoken).toContain("/tmp/x.log 新增行");
     expect(brief.model).toBe("none");
+  });
+});
+
+describe("brief age cutoff, prioritization, and merged briefing", () => {
+  function makeBrief(overrides: Partial<AgentBrief>): AgentBrief {
+    return {
+      paneId: "t1",
+      label: "whistle Claude",
+      status: "done",
+      headline: "done",
+      decision: null,
+      spoken: "whistle Claude 已完成。",
+      model: "gemini-4-hydrogen",
+      timestamp: 10_000,
+      ...overrides,
+    };
+  }
+
+  test("isBriefTooOldToSpeak rejects briefs strictly older than 2 hours", () => {
+    const now = 10_000_000;
+    expect(isBriefTooOldToSpeak({ timestamp: now - MAX_SPOKEN_BRIEF_AGE_MS }, now)).toBe(false);
+    expect(isBriefTooOldToSpeak({ timestamp: now - MAX_SPOKEN_BRIEF_AGE_MS - 1 }, now)).toBe(true);
+  });
+
+  test("sortBriefsByPriority orders blocked/decision first, then error, then done", () => {
+    const done1 = makeBrief({ paneId: "t1", label: "api Codex", status: "done" });
+    const err1 = makeBrief({ paneId: "t2", label: "web Claude", status: "error", spoken: "web Claude 构建报错。" });
+    const blocked1 = makeBrief({
+      paneId: "t3",
+      label: "whistle Claude",
+      status: "blocked",
+      decision: "是否覆盖迁移文件？",
+      spoken: "whistle Claude 等你确认是否覆盖迁移文件。",
+    });
+    const done2 = makeBrief({ paneId: "t4", label: "docs Codex", status: "done" });
+
+    const sorted = sortBriefsByPriority([done1, err1, blocked1, done2]);
+    expect(sorted.map((b) => b.paneId)).toEqual(["t3", "t2", "t1", "t4"]);
+
+    const fallback = formatMergedBriefsFallback([done1, err1, blocked1, done2]);
+    expect(fallback.indexOf("whistle Claude")).toBeLessThan(fallback.indexOf("web Claude"));
+    expect(fallback.indexOf("web Claude")).toBeLessThan(fallback.indexOf("api Codex、docs Codex已完成"));
+  });
+
+  test("mergeBriefsForSpeech uses summaryModel for multiple briefs, skips model for single brief, and falls back on error", async () => {
+    const calls: Array<{ model: string; contents: string }> = [];
+    const ai = {
+      models: {
+        generateContent: async (req: { model: string; contents: string }) => {
+          calls.push(req);
+          return { text: "先看 whistle Claude 的确认请求，另外 api Codex 已完成。" };
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const cfg = {
+      language: "zh-CN",
+      summaryModel: "gemini-4-hydrogen",
+      summaryThinking: "LOW",
+    } as WhistleConfig;
+
+    const bDone = makeBrief({ paneId: "t1", label: "api Codex", status: "done", spoken: "api Codex 跑完测试了。" });
+    const bBlocked = makeBrief({
+      paneId: "t2",
+      label: "whistle Claude",
+      status: "blocked",
+      decision: "批准发布？",
+      spoken: "whistle Claude 在等你批准发布。",
+    });
+
+    // Single brief bypasses LLM merge.
+    expect(await mergeBriefsForSpeech(ai, cfg, [bDone])).toBe("api Codex 跑完测试了。");
+    expect(calls.length).toBe(0);
+
+    // Multiple briefs call summaryModel with priority-sorted prompt.
+    const prompt = buildMergeBriefsPrompt(cfg, [bDone, bBlocked]);
+    expect(prompt.indexOf("[NEEDS_DECISION] whistle Claude")).toBeLessThan(prompt.indexOf("[DONE] api Codex"));
+
+    const merged = await mergeBriefsForSpeech(ai, cfg, [bDone, bBlocked]);
+    expect(calls.length).toBe(1);
+    expect(calls[0]?.model).toBe("gemini-4-hydrogen");
+    expect(merged).toBe("先看 whistle Claude 的确认请求，另外 api Codex 已完成。");
+
+    // On error, falls back deterministically.
+    const failingAi = {
+      models: {
+        generateContent: async () => {
+          throw new Error("quota exceeded");
+        },
+      },
+    } as unknown as GoogleGenAI;
+    const fallbackText = await mergeBriefsForSpeech(failingAi, cfg, [bDone, bBlocked]);
+    expect(fallbackText).toContain("whistle Claude 在等你批准发布。");
+    expect(fallbackText).toContain("api Codex已完成");
   });
 });

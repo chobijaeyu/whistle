@@ -1265,6 +1265,8 @@
     let briefListenTicker = null;
     let briefListenLoudFrames = 0;
     let briefAudioSource = null;
+    let deferredListenSpeakId = null;
+    let deferredListenWindowMs = 5000;
 
     let lastAssistantBody = null;
     let lastUserBody = null;
@@ -1780,6 +1782,7 @@
 
     function stopBriefTts() {
       briefTtsToken += 1;
+      deferredListenSpeakId = null;
       if (briefAudioSource) {
         const src = briefAudioSource;
         briefAudioSource = null;
@@ -1918,6 +1921,7 @@
       stopBriefListen(true);
       stopBriefTts();
       const token = ++briefTtsToken;
+      const speakId = typeof msg.speakId === "number" ? msg.speakId : null;
       state.briefSpeaking = true;
       hideWelcome();
       renderChrome();
@@ -1929,6 +1933,14 @@
         if (token !== briefTtsToken || state.callPhase !== "standby") return;
         state.briefSpeaking = false;
         renderChrome();
+        if (speakId !== null) {
+          wsSend({ type: "brief_tts_done", speakId });
+        }
+        if (speakId !== null && state.pendingBriefs > 0) {
+          deferredListenSpeakId = speakId;
+          deferredListenWindowMs = listenWindowMs;
+          return;
+        }
         void startBriefListenWindow(token, listenWindowMs);
       });
     }
@@ -2313,6 +2325,18 @@
           }
         } else if (msg.type === "speak_brief") {
           handleSpeakBrief(msg);
+        } else if (msg.type === "brief_tts_idle") {
+          if (
+            deferredListenSpeakId !== null &&
+            msg.speakId === deferredListenSpeakId &&
+            state.callPhase === "standby" &&
+            !state.briefSpeaking &&
+            !state.briefListening
+          ) {
+            const winMs = deferredListenWindowMs;
+            deferredListenSpeakId = null;
+            void startBriefListenWindow(briefTtsToken, winMs);
+          }
         } else if (msg.type === "wake_call") {
           playWakeChime();
           hideWelcome();
@@ -2324,9 +2348,7 @@
             if (state.callPhase === "live" || state.callPhase === "connecting") {
               enterStandbyLocally(true);
             } else if (state.briefSpeaking || state.briefListening) {
-              stopBriefTts();
-              stopBriefListen(true);
-              renderChrome();
+              enterStandbyLocally(true, "user_stopped_tts");
             }
           } else if (msg.action === "toggle") {
             void toggleCall();

@@ -619,4 +619,83 @@ describe("public/index.html call startup cancellation and mic lifecycle", () => 
     expect(h.state.briefListening).toBe(false);
     expect(h.tracksStopped).toBe(1);
   });
+
+  test("sends brief_tts_done and defers local listen window while pendingBriefs > 0 until merged brief finishes", async () => {
+    const h = createBrowserHarness();
+    h.state.callPhase = "standby";
+    h.state.voiceMode = "standby";
+
+    h.receive({
+      type: "speak_brief",
+      speakId: 1,
+      brief: { paneId: "t1", label: "whistle Claude", status: "done", spoken: "第一条" },
+      spokenText: "第一条",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 5000,
+    });
+    await Bun.sleep(5);
+
+    // While first brief is playing, server reports 2 queued briefs.
+    h.receive({ type: "pending_briefs", count: 2 });
+    h.bufferSource?.onended?.();
+    await Bun.sleep(5);
+
+    // Client notifies brief_tts_done and does NOT prematurely open mic between back-to-back utterances.
+    expect(h.sentMessages).toContainEqual({ type: "brief_tts_done", speakId: 1 });
+    expect(h.state.briefListening).toBe(false);
+    expect(h.micRequests).toBe(0);
+
+    // Server drains backlog and sends merged speak_brief (#2).
+    h.receive({ type: "pending_briefs", count: 0 });
+    h.receive({
+      type: "speak_brief",
+      speakId: 2,
+      brief: { paneId: "t2", label: "web Claude", status: "blocked", spoken: "合并简报" },
+      spokenText: "合并简报",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 40,
+    });
+    await Bun.sleep(5);
+    expect(h.state.briefSpeaking).toBe(true);
+
+    // When merged brief finishes with pendingBriefs === 0, client sends brief_tts_done and opens local listen window.
+    h.bufferSource?.onended?.();
+    await Bun.sleep(5);
+    expect(h.sentMessages).toContainEqual({ type: "brief_tts_done", speakId: 2 });
+    expect(h.state.briefListening).toBe(true);
+    expect(h.micRequests).toBe(1);
+    h.resolveMic();
+    await Bun.sleep(55);
+    expect(h.state.briefListening).toBe(false);
+    expect(h.tracksStopped).toBe(1);
+  });
+
+  test("opens deferred listen window when server replies brief_tts_idle after pruning stale backlog", async () => {
+    const h = createBrowserHarness();
+    h.state.callPhase = "standby";
+    h.state.voiceMode = "standby";
+
+    h.receive({
+      type: "speak_brief",
+      speakId: 7,
+      brief: { paneId: "t1", label: "whistle Claude", status: "done", spoken: "完成" },
+      spokenText: "完成",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 40,
+    });
+    await Bun.sleep(5);
+    h.receive({ type: "pending_briefs", count: 1 });
+    h.bufferSource?.onended?.();
+    await Bun.sleep(5);
+    expect(h.state.briefListening).toBe(false);
+    expect(h.micRequests).toBe(0);
+
+    h.receive({ type: "brief_tts_idle", speakId: 7 });
+    await Bun.sleep(5);
+    expect(h.state.briefListening).toBe(true);
+    expect(h.micRequests).toBe(1);
+    h.resolveMic();
+    await Bun.sleep(55);
+    expect(h.state.briefListening).toBe(false);
+  });
 });

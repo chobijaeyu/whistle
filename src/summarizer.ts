@@ -202,3 +202,112 @@ export async function summarizeAgentOutput(
     };
   }
 }
+
+export const MAX_SPOKEN_BRIEF_AGE_MS = 2 * 60 * 60 * 1000;
+
+export type BriefMerger = (briefs: AgentBrief[]) => Promise<string>;
+
+export function isBriefTooOldToSpeak(brief: Pick<AgentBrief, "timestamp">, now = Date.now()): boolean {
+  return now - brief.timestamp > MAX_SPOKEN_BRIEF_AGE_MS;
+}
+
+export function briefPriority(brief: Pick<AgentBrief, "status" | "decision">): number {
+  if (brief.status === "blocked" || Boolean(brief.decision?.trim())) return 0;
+  if (brief.status === "error") return 1;
+  return 2;
+}
+
+export function sortBriefsByPriority(briefs: AgentBrief[]): AgentBrief[] {
+  return briefs
+    .map((brief, index) => ({ brief, index, priority: briefPriority(brief) }))
+    .sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : a.index - b.index))
+    .map((item) => item.brief);
+}
+
+export function formatMergedBriefsFallback(briefs: AgentBrief[]): string {
+  const sorted = sortBriefsByPriority(briefs);
+  if (sorted.length === 0) return "";
+  if (sorted.length === 1) return sorted[0]!.spoken;
+
+  const urgent: string[] = [];
+  const doneLabels: string[] = [];
+  for (const brief of sorted) {
+    if (briefPriority(brief) < 2) {
+      urgent.push(brief.spoken.trim());
+    } else {
+      doneLabels.push(brief.label);
+    }
+  }
+
+  const parts: string[] = [...urgent.filter((s) => s.length > 0)];
+  if (doneLabels.length > 0) {
+    const prefix = parts.length > 0 ? "另外" : "";
+    parts.push(`${prefix}${doneLabels.join("、")}已完成。`);
+  }
+  return parts.join(" ");
+}
+
+export function buildMergeBriefsPrompt(
+  config: Pick<WhistleConfig, "language">,
+  briefs: AgentBrief[],
+): string {
+  const sorted = sortBriefsByPriority(briefs);
+  const items = sorted.map((b, i) => {
+    const tag =
+      b.status === "blocked" || b.decision?.trim()
+        ? "NEEDS_DECISION"
+        : b.status === "error"
+          ? "ERROR"
+          : "DONE";
+    return [
+      `${i + 1}. [${tag}] ${b.label} (status=${b.status})`,
+      `   headline: ${b.headline}`,
+      `   spoken: ${b.spoken}`,
+      b.decision ? `   decision: ${b.decision}` : null,
+      b.backgroundTasks?.length ? `   background_tasks: ${b.backgroundTasks.join("; ")}` : null,
+    ]
+      .filter((line): line is string => line !== null)
+      .join("\n");
+  });
+
+  return [
+    `You are a concise voice briefing assistant combining multiple queued coding-agent updates into ONE short spoken paragraph.`,
+    `Target spoken language: ${config.language}.`,
+    `Rules:`,
+    `- Put items marked [NEEDS_DECISION] and [ERROR] FIRST with enough detail for the user to decide or act.`,
+    `- Mention [DONE] items briefly in one short passing phrase at the end (group multiple simple completions together).`,
+    `- Refer to each agent strictly by its given label.`,
+    `- Output ONE natural, direct spoken paragraph (2-4 short sentences, no bullet points, no markdown, no code/paths unless essential).`,
+    ``,
+    `Queued updates (sorted by priority):`,
+    ...items,
+  ].join("\n");
+}
+
+export async function mergeBriefsForSpeech(
+  ai: GoogleGenAI,
+  config: Pick<WhistleConfig, "language" | "summaryModel" | "summaryThinking">,
+  briefs: AgentBrief[],
+): Promise<string> {
+  const sorted = sortBriefsByPriority(briefs);
+  if (sorted.length === 0) return "";
+  if (sorted.length === 1) return sorted[0]!.spoken;
+
+  const fallback = formatMergedBriefsFallback(sorted);
+  const prompt = buildMergeBriefsPrompt(config, sorted);
+
+  try {
+    const response = await ai.models.generateContent({
+      model: config.summaryModel,
+      contents: prompt,
+      config: {
+        thinkingConfig: { thinkingLevel: config.summaryThinking },
+      },
+    });
+    const merged = response.text?.trim();
+    return merged || fallback;
+  } catch (err) {
+    console.warn(`[whistle] brief merge (${config.summaryModel}) failed:`, err);
+    return fallback;
+  }
+}

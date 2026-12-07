@@ -12,7 +12,15 @@ import {
   type ResumptionState,
   type UsageSnapshot,
 } from "./live.ts";
-import { summarizeAgentOutput, type AgentBrief } from "./summarizer.ts";
+import {
+  formatMergedBriefsFallback,
+  isBriefTooOldToSpeak,
+  mergeBriefsForSpeech,
+  sortBriefsByPriority,
+  summarizeAgentOutput,
+  type AgentBrief,
+  type BriefMerger,
+} from "./summarizer.ts";
 import {
   computeListenWindowMs,
   synthesizeBriefSpeech,
@@ -136,6 +144,9 @@ export interface ClientSocketData {
   sleepTimer: ReturnType<typeof setTimeout> | null;
   activeToolCount: number;
   recentSpokenBriefs: AgentBrief[];
+  speakingBrief: boolean;
+  activeSpeakId: number;
+  speakTimeoutTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export interface VoiceClient {
@@ -160,6 +171,9 @@ export function createClientSocketData(pace: SpeechPace, lastActiveSeq = 0): Cli
     sleepTimer: null,
     activeToolCount: 0,
     recentSpokenBriefs: [],
+    speakingBrief: false,
+    activeSpeakId: 0,
+    speakTimeoutTimer: null,
   };
 }
 
@@ -176,6 +190,7 @@ function pickMostRecentlyActive<T extends VoiceClient>(candidates: T[]): T | nul
 export type BriefDeliveryTarget<T extends VoiceClient = VoiceClient> =
   | { kind: "open"; client: T }
   | { kind: "connecting"; client: T }
+  | { kind: "speaking"; client: T }
   | { kind: "standby"; client: T }
   | { kind: "none" };
 
@@ -186,6 +201,9 @@ export function selectBriefDeliveryTarget<T extends VoiceClient>(clients: Iterab
 
   const connecting = pickMostRecentlyActive(list.filter((c) => c.data.connecting));
   if (connecting) return { kind: "connecting", client: connecting };
+
+  const speaking = pickMostRecentlyActive(list.filter((c) => c.data.speakingBrief));
+  if (speaking) return { kind: "speaking", client: speaking };
 
   const standby = pickMostRecentlyActive(
     list.filter((c) => c.data.armed && c.data.voiceMode === "standby" && !c.data.connecting),
@@ -273,11 +291,14 @@ export type ServerMessage =
   | { type: "brief"; brief: AgentBrief }
   | {
       type: "speak_brief";
+      speakId: number;
       brief: AgentBrief;
+      briefs: AgentBrief[];
       spokenText: string;
       audio: TtsAudio | null;
       listenWindowMs: number;
     }
+  | { type: "brief_tts_idle"; speakId: number }
   | {
       type: "voice_state";
       state: VoiceMode;
@@ -309,13 +330,16 @@ export type ClientMessage =
   | { type: "audio"; data: string; speech?: boolean }
   | { type: "audio_end" }
   | { type: "text"; text: string }
-  | { type: "brief_agent"; paneId: string };
+  | { type: "brief_agent"; paneId: string }
+  | { type: "brief_tts_done"; speakId: number };
 
 export interface VoiceCoordinatorOptions {
   cooldownSec: number;
   pendingBriefs: PendingBriefQueue;
   createBridge: BridgeFactory | null;
   synthesizeSpeech?: TtsSynthesizer | null;
+  mergeBriefs?: BriefMerger | null;
+  briefSpeakTimeoutMs?: number;
   now?: () => number;
   sleepTimeoutMs?: number;
   sleepGraceMs?: number;
@@ -323,6 +347,7 @@ export interface VoiceCoordinatorOptions {
 
 const RECENT_BRIEF_CONTEXT_TTL_MS = 10 * 60 * 1000;
 const MAX_RECENT_SPOKEN_BRIEFS = 5;
+const DEFAULT_BRIEF_SPEAK_TIMEOUT_MS = 90_000;
 
 export class VoiceCoordinator {
   readonly clients = new Set<VoiceClient>();
@@ -330,6 +355,8 @@ export class VoiceCoordinator {
   private readonly pendingBriefs: PendingBriefQueue;
   private readonly createBridge: BridgeFactory | null;
   private readonly synthesizeSpeech: TtsSynthesizer | null;
+  private readonly mergeBriefs: BriefMerger | null;
+  private readonly briefSpeakTimeoutMs: number;
   private readonly now: () => number;
   private readonly sleepTimeoutMs: number;
   private readonly sleepGraceMs: number;
@@ -341,6 +368,8 @@ export class VoiceCoordinator {
     this.pendingBriefs = options.pendingBriefs;
     this.createBridge = options.createBridge;
     this.synthesizeSpeech = options.synthesizeSpeech ?? null;
+    this.mergeBriefs = options.mergeBriefs ?? null;
+    this.briefSpeakTimeoutMs = options.briefSpeakTimeoutMs ?? DEFAULT_BRIEF_SPEAK_TIMEOUT_MS;
     this.now = options.now ?? Date.now;
     this.sleepTimeoutMs = options.sleepTimeoutMs ?? 3500;
     this.sleepGraceMs = options.sleepGraceMs ?? 900;
@@ -404,6 +433,18 @@ export class VoiceCoordinator {
       ws.data.sleepTimer = null;
     }
     ws.data.sleepPending = false;
+    this.clearSpeakState(ws);
+  }
+
+  private clearSpeakState(ws: VoiceClient): void {
+    if (ws.data.speakTimeoutTimer) {
+      clearTimeout(ws.data.speakTimeoutTimer);
+      ws.data.speakTimeoutTimer = null;
+    }
+    if (ws.data.speakingBrief) {
+      ws.data.speakingBrief = false;
+      ws.data.activeSpeakId += 1;
+    }
   }
 
   cancelIdleTimers(ws: VoiceClient): void {
@@ -485,13 +526,55 @@ export class VoiceCoordinator {
     }
   }
 
-  async speakBriefsToClient(ws: VoiceClient, briefs: AgentBrief[], spokenTextOverride?: string): Promise<void> {
-    if (briefs.length === 0) return;
-    for (const brief of briefs) {
+  async speakBriefsToClient(ws: VoiceClient, briefs: AgentBrief[], spokenTextOverride?: string): Promise<boolean> {
+    const now = this.now();
+    const fresh = briefs.filter((b) => !isBriefTooOldToSpeak(b, now));
+    if (fresh.length === 0) return false;
+
+    const sorted = sortBriefsByPriority(fresh);
+    if (ws.data.speakTimeoutTimer) {
+      clearTimeout(ws.data.speakTimeoutTimer);
+      ws.data.speakTimeoutTimer = null;
+    }
+    const speakId = ++ws.data.activeSpeakId;
+    ws.data.speakingBrief = true;
+    ws.data.speakTimeoutTimer = setTimeout(() => {
+      if (ws.data.activeSpeakId !== speakId || !ws.data.speakingBrief) return;
+      console.warn(`[whistle] brief TTS completion timed out (speakId=${speakId}) — advancing backlog`);
+      this.handleBriefTtsDone(ws, speakId);
+    }, this.briefSpeakTimeoutMs);
+
+    for (const brief of sorted) {
       this.recordRecentSpokenBrief(ws, brief);
     }
-    const spokenText = (spokenTextOverride ?? briefs.map((b) => b.spoken).join(" ")).trim();
-    const listenWindowMs = Math.max(...briefs.map((b) => computeListenWindowMs(b)));
+
+    let spokenText: string;
+    if (spokenTextOverride !== undefined) {
+      spokenText = spokenTextOverride.trim();
+    } else if (sorted.length === 1) {
+      spokenText = sorted[0]!.spoken.trim();
+    } else if (this.mergeBriefs) {
+      try {
+        spokenText = (await this.mergeBriefs(sorted)).trim() || formatMergedBriefsFallback(sorted);
+      } catch {
+        spokenText = formatMergedBriefsFallback(sorted);
+      }
+    } else {
+      spokenText = formatMergedBriefsFallback(sorted);
+    }
+
+    if (
+      !this.clients.has(ws) ||
+      ws.data.activeSpeakId !== speakId ||
+      ws.data.voiceMode !== "standby" ||
+      ws.data.connecting ||
+      Boolean(ws.data.bridge?.isOpen())
+    ) {
+      if (ws.data.activeSpeakId === speakId) this.clearSpeakState(ws);
+      return false;
+    }
+
+    const listenWindowMs = Math.max(...sorted.map((b) => computeListenWindowMs(b)));
 
     let audio: TtsAudio | null = null;
     if (this.synthesizeSpeech && spokenText) {
@@ -504,28 +587,61 @@ export class VoiceCoordinator {
 
     if (
       !this.clients.has(ws) ||
+      ws.data.activeSpeakId !== speakId ||
       ws.data.voiceMode !== "standby" ||
       ws.data.connecting ||
       Boolean(ws.data.bridge?.isOpen())
     ) {
-      return;
+      if (ws.data.activeSpeakId === speakId) this.clearSpeakState(ws);
+      return false;
     }
 
     this.send(ws, {
       type: "speak_brief",
-      brief: briefs[briefs.length - 1]!,
+      speakId,
+      brief: sorted[0]!,
+      briefs: sorted,
       spokenText,
       audio,
       listenWindowMs,
     });
+    return true;
+  }
+
+  handleBriefTtsDone(ws: VoiceClient, speakId: number): void {
+    if (!this.clients.has(ws) || ws.data.activeSpeakId !== speakId) return;
+    if (ws.data.speakTimeoutTimer) {
+      clearTimeout(ws.data.speakTimeoutTimer);
+      ws.data.speakTimeoutTimer = null;
+    }
+    ws.data.speakingBrief = false;
+
+    if (ws.data.voiceMode !== "standby" || ws.data.connecting || ws.data.bridge?.isOpen()) {
+      return;
+    }
+
+    const queued = this.pendingBriefs.drain();
+    if (queued.length > 0) {
+      this.broadcastPendingCount();
+    }
+    const now = this.now();
+    const fresh = queued.filter((b) => !isBriefTooOldToSpeak(b, now));
+    if (fresh.length > 0) {
+      void this.speakBriefsToClient(ws, fresh);
+      return;
+    }
+    this.send(ws, { type: "brief_tts_idle", speakId });
   }
 
   deliverPendingBriefsViaTts(ws: VoiceClient): void {
-    if (!this.clients.has(ws) || ws.data.voiceMode !== "standby") return;
+    if (!this.clients.has(ws) || ws.data.voiceMode !== "standby" || ws.data.speakingBrief) return;
     const queued = this.pendingBriefs.drain();
     if (queued.length === 0) return;
     this.broadcastPendingCount();
-    void this.speakBriefsToClient(ws, queued);
+    const now = this.now();
+    const fresh = queued.filter((b) => !isBriefTooOldToSpeak(b, now));
+    if (fresh.length === 0) return;
+    void this.speakBriefsToClient(ws, fresh);
   }
 
   private flushPendingBriefs(ws: VoiceClient, bridge: LiveBridgeLike): void {
@@ -533,14 +649,17 @@ export class VoiceCoordinator {
     const queued = this.pendingBriefs.drain();
     if (queued.length === 0) return;
     this.broadcastPendingCount();
+    const now = this.now();
+    const fresh = sortBriefsByPriority(queued.filter((b) => !isBriefTooOldToSpeak(b, now)));
+    if (fresh.length === 0) return;
     try {
-      const sent = bridge.announceBriefs(queued);
+      const sent = bridge.announceBriefs(fresh);
       if (!sent) {
-        this.pendingBriefs.requeueIfAbsent(queued);
+        this.pendingBriefs.requeueIfAbsent(fresh);
         this.broadcastPendingCount();
       }
     } catch {
-      this.pendingBriefs.requeueIfAbsent(queued);
+      this.pendingBriefs.requeueIfAbsent(fresh);
       this.broadcastPendingCount();
     }
   }
@@ -680,6 +799,11 @@ export class VoiceCoordinator {
   deliverBrief(brief: AgentBrief): void {
     this.broadcast({ type: "brief", brief });
 
+    if (isBriefTooOldToSpeak(brief, this.now())) {
+      console.log(`[whistle] brief for ${brief.paneId} is older than 2h — displayed only, not spoken`);
+      return;
+    }
+
     const target = selectBriefDeliveryTarget(this.clients);
     if (target.kind === "open") {
       this.cancelIdleTimers(target.client);
@@ -699,7 +823,7 @@ export class VoiceCoordinator {
     this.pendingBriefs.enqueue(brief);
     this.broadcastPendingCount();
 
-    if (target.kind === "connecting") {
+    if (target.kind === "connecting" || target.kind === "speaking") {
       return;
     }
 
@@ -757,6 +881,7 @@ export function startServer(config: WhistleConfig) {
     pendingBriefs,
     createBridge: ai ? (emit, options) => new LiveBridge(ai, config, herdr, emit, options) : null,
     synthesizeSpeech: ai ? (text) => synthesizeBriefSpeech(ai, config, text) : null,
+    mergeBriefs: ai ? (briefs) => mergeBriefsForSpeech(ai, config, briefs) : null,
   });
   let lastHerdrError: string | undefined;
 
@@ -989,6 +1114,11 @@ export function startServer(config: WhistleConfig) {
 
         if (msg.type === "text") {
           hub.handleText(ws, msg.text);
+          return;
+        }
+
+        if (msg.type === "brief_tts_done") {
+          hub.handleBriefTtsDone(ws, Number(msg.speakId));
           return;
         }
 

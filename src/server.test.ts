@@ -199,11 +199,16 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
     const speakMsg = tabA.messages.find((m) => m.type === "speak_brief");
     expect(speakMsg).toEqual({
       type: "speak_brief",
+      speakId: 1,
       brief,
+      briefs: [brief],
       spokenText: "build finished",
       audio: { data: "PCM_BASE64", mimeType: "audio/pcm;rate=24000" },
       listenWindowMs: 5000,
     });
+
+    // Finish first TTS utterance before next brief arrives.
+    hub.handleBriefTtsDone(tabA, 1);
 
     // Blocked / needs-decision briefs use an 8s listen window.
     const blockedBrief = makeBrief("t2", "waiting for approval", { status: "blocked", decision: "Approve rm?" });
@@ -230,8 +235,8 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
       synthesizeSpeech: async () => ({ data: "TTS_DATA", mimeType: "audio/pcm;rate=24000" }),
     });
 
-    const b1 = makeBrief("t1", "first done");
-    const b2 = makeBrief("t2", "needs approval", { status: "blocked" });
+    const b1 = makeBrief("t1", "first done", { label: "api Codex" });
+    const b2 = makeBrief("t2", "needs approval", { label: "whistle Claude", status: "blocked" });
     hub.deliverBrief(b1);
     hub.deliverBrief(b2);
     expect(queue.size()).toBe(2);
@@ -247,7 +252,155 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
     expect(queue.size()).toBe(0);
     const speakMsg = tab.messages.find((m) => m.type === "speak_brief");
     expect(speakMsg && speakMsg.type === "speak_brief" ? speakMsg.listenWindowMs : null).toBe(8000);
-    expect(speakMsg && speakMsg.type === "speak_brief" ? speakMsg.spokenText : "").toBe("first done needs approval");
+    expect(speakMsg && speakMsg.type === "speak_brief" ? speakMsg.spokenText : "").toBe(
+      "needs approval 另外api Codex已完成。",
+    );
+  });
+
+  test("speaks first brief immediately, queues new briefs without interrupting, then merges backlog on brief_tts_done", async () => {
+    const queue = new PendingBriefQueue(10);
+    const { factory } = createControllableBridgeFactory();
+    const mergedInputs: AgentBrief[][] = [];
+    const ttsInputs: string[] = [];
+
+    const hub = new VoiceCoordinator({
+      cooldownSec: 25,
+      pendingBriefs: queue,
+      createBridge: factory,
+      synthesizeSpeech: async (text) => {
+        ttsInputs.push(text);
+        return { data: "AUDIO", mimeType: "audio/pcm;rate=24000" };
+      },
+      mergeBriefs: async (briefs) => {
+        mergedInputs.push(briefs);
+        return `合并播报：先处理 ${briefs[0]!.label}，其余已完成。`;
+      },
+    });
+
+    const tabA = makeClient();
+    const tabB = makeClient();
+    hub.addClient(tabA);
+    hub.addClient(tabB);
+    tabA.data.armed = true;
+    tabA.data.voiceMode = "standby";
+    tabB.data.armed = true;
+    tabB.data.voiceMode = "standby";
+    hub.touch(tabA);
+
+    // 1. First brief speaks immediately with no delay.
+    const b1 = makeBrief("t1", "whistle Claude 完成了", { label: "whistle Claude" });
+    hub.deliverBrief(b1);
+    await Bun.sleep(10);
+    expect(tabA.messages.filter((m) => m.type === "speak_brief").length).toBe(1);
+    expect(ttsInputs).toEqual(["whistle Claude 完成了"]);
+
+    // 2. Two more briefs arrive while b1 is still speaking -> NOT interrupted, NOT sent to tabB, queued instead.
+    const b2 = makeBrief("t2", "api Codex 完成了", { label: "api Codex", status: "done" });
+    const b3 = makeBrief("t3", "web Claude 报错了", {
+      label: "web Claude",
+      status: "blocked",
+      decision: "是否回滚？",
+    });
+    hub.deliverBrief(b2);
+    hub.deliverBrief(b3);
+    await Bun.sleep(10);
+
+    expect(tabA.messages.filter((m) => m.type === "speak_brief").length).toBe(1);
+    expect(tabB.messages.filter((m) => m.type === "speak_brief").length).toBe(0);
+    expect(queue.size()).toBe(2);
+
+    // 3. Client finishes speaking b1 -> backlog is merged with priority (blocked first) and spoken immediately.
+    hub.handleBriefTtsDone(tabA, 1);
+    await Bun.sleep(10);
+
+    expect(queue.size()).toBe(0);
+    expect(mergedInputs.length).toBe(1);
+    expect(mergedInputs[0]!.map((b) => b.paneId)).toEqual(["t3", "t2"]);
+    expect(ttsInputs).toEqual(["whistle Claude 完成了", "合并播报：先处理 web Claude，其余已完成。"]);
+
+    const speakMsgs = tabA.messages.filter((m) => m.type === "speak_brief");
+    expect(speakMsgs.length).toBe(2);
+    expect(speakMsgs[1]?.type === "speak_brief" ? speakMsgs[1].listenWindowMs : null).toBe(8000);
+    expect(speakMsgs[1]?.type === "speak_brief" ? speakMsgs[1].speakId : null).toBe(2);
+  });
+
+  test("displays briefs older than 2 hours on page without speaking, queueing, or sending to Live", async () => {
+    let clock = 20_000_000;
+    const queue = new PendingBriefQueue(10);
+    const { factory, created } = createControllableBridgeFactory();
+    const ttsCalls: string[] = [];
+
+    const hub = new VoiceCoordinator({
+      cooldownSec: 25,
+      pendingBriefs: queue,
+      createBridge: factory,
+      now: () => clock,
+      synthesizeSpeech: async (text) => {
+        ttsCalls.push(text);
+        return { data: "AUDIO", mimeType: "audio/pcm;rate=24000" };
+      },
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    tab.data.armed = true;
+    tab.data.voiceMode = "standby";
+
+    const staleBrief = makeBrief("t-old", "两小时前的旧简报", {
+      timestamp: clock - 2 * 60 * 60 * 1000 - 1000,
+    });
+    hub.deliverBrief(staleBrief);
+    await Bun.sleep(10);
+
+    // Displayed on page, NOT spoken, NOT queued.
+    expect(tab.messages.some((m) => m.type === "brief" && m.brief.paneId === "t-old")).toBe(true);
+    expect(tab.messages.some((m) => m.type === "speak_brief")).toBe(false);
+    expect(ttsCalls).toEqual([]);
+    expect(queue.size()).toBe(0);
+
+    // Also test a brief that was queued while fresh, then aged past 2h before TTS finishes -> pruned, emits brief_tts_idle.
+    const fresh1 = makeBrief("t1", "当前简报", { timestamp: clock });
+    const agedLater = makeBrief("t2", "后来过期的积压简报", { timestamp: clock });
+    hub.deliverBrief(fresh1);
+    await Bun.sleep(10);
+    hub.deliverBrief(agedLater);
+    expect(queue.size()).toBe(1);
+
+    clock += 2 * 60 * 60 * 1000 + 5000;
+    hub.handleBriefTtsDone(tab, 1);
+    await Bun.sleep(10);
+
+    expect(queue.size()).toBe(0);
+    expect(tab.messages.filter((m) => m.type === "speak_brief").length).toBe(1);
+    expect(tab.messages).toContainEqual({ type: "brief_tts_idle", speakId: 1 });
+    expect(created.length).toBe(0);
+  });
+
+  test("briefSpeakTimeoutMs advances wedged speaking state if client never sends brief_tts_done", async () => {
+    const queue = new PendingBriefQueue(10);
+    const { factory } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({
+      cooldownSec: 25,
+      pendingBriefs: queue,
+      createBridge: factory,
+      briefSpeakTimeoutMs: 35,
+      synthesizeSpeech: async () => ({ data: "AUDIO", mimeType: "audio/pcm;rate=24000" }),
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    tab.data.armed = true;
+    tab.data.voiceMode = "standby";
+
+    hub.deliverBrief(makeBrief("t1", "first"));
+    await Bun.sleep(5);
+    hub.deliverBrief(makeBrief("t2", "second"));
+    expect(queue.size()).toBe(1);
+
+    await Bun.sleep(50);
+    expect(queue.size()).toBe(0);
+    expect(tab.messages.filter((m) => m.type === "speak_brief").length).toBe(2);
+    hub.removeClient(tab);
   });
 
   test("announces brief to only the most recently active open client when multiple tabs are live", async () => {
