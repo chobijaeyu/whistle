@@ -720,6 +720,7 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
       "user_transcript",
       "tool_call",
       "assistant_transcript",
+      "send_receipt",
       "user_transcript",
     ]);
     expect(entries[1]).toEqual({
@@ -748,7 +749,8 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
       type: "assistant_transcript",
       text: "好的，已发给 whistle Claude。",
     });
-    expect(entries[5]).toEqual({
+    expect(entries[5]?.type).toBe("send_receipt");
+    expect(entries[6]).toEqual({
       type: "user_transcript",
       text: "谢谢",
       source: "text",
@@ -812,8 +814,16 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
         },
       ],
       spokenText: "已发到 daily-work Claude",
-      audio: { data: "RECEIPT_PCM", mimeType: "audio/pcm;rate=24000" },
+      audio: null,
+      audioPending: true,
     });
+    expect(tab.messages.filter((m) => m.type === "send_receipt_audio")).toEqual([
+      {
+        type: "send_receipt_audio",
+        receiptId: 1,
+        audio: { data: "RECEIPT_PCM", mimeType: "audio/pcm;rate=24000" },
+      },
+    ]);
     expect(ttsCalls).toEqual(["已发到 daily-work Claude"]);
 
     // Existing tool_call history entry keeps exact unchanged format; new send_receipt entry is appended without audio.
@@ -1406,6 +1416,258 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
     expect(created.length).toBe(2);
     const seeded2 = created[1]!.seededContexts.flat();
     expect(seeded2.map((b) => b.spoken)).toEqual(["最新进展已完成"]);
+
+    hub.removeClient(tab);
+  });
+
+  test("review4 高1: late completion of an earlier send_to_agent does NOT offset a newer approved proposal's zero-call warning", async () => {
+    let clock = 200_000_000;
+    const entries: HistoryEventPayload[] = [];
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({
+      cooldownSec: 0,
+      pendingBriefs: new PendingBriefQueue(20),
+      createBridge: factory,
+      history: { append: (e) => entries.push(e) },
+      now: () => clock,
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    await hub.openLiveForClient(tab);
+
+    // Turn 1: A starts sending (still in-flight).
+    created[0]!.emit({
+      type: "tool_call",
+      callId: "call-old-A",
+      name: "send_to_agent",
+      args: { target: "t1", message: "任务 A" },
+      status: "running",
+    });
+
+    // Decision brief for B arrives and user approves B ("好的。").
+    clock += 2_000;
+    hub.deliverBrief(
+      makeBrief("t2", "web Claude 建议合并修复", {
+        label: "web Claude",
+        status: "done",
+        decision: "是否让 web Claude 合并修复？",
+        timestamp: clock,
+      }),
+    );
+    created[0]!.emit({ type: "transcript", role: "user", text: "好的。" });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "好的，我来安排。" });
+
+    // Old call A finishes AFTER user approved B — must NOT mark B's pendingSend as called!
+    clock += 1_000;
+    created[0]!.emit({
+      type: "tool_call",
+      callId: "call-old-A",
+      name: "send_to_agent",
+      args: { target: "t1", message: "任务 A" },
+      status: "done",
+      summary: "sent to api Claude",
+      result: { ok: true, pane_id: "t1", label: "api Claude", sent: "任务 A" },
+    });
+
+    // Turn ends with ZERO send_to_agent calls for B.
+    created[0]!.emit({ type: "turn_complete" });
+    await Bun.sleep(10);
+
+    // Receipt for A is emitted, AND zero-call warning for B MUST still fire!
+    const receipts = tab.messages.filter((m) => m.type === "send_receipt");
+    expect(receipts.length).toBe(1);
+    expect(receipts[0]?.type === "send_receipt" ? receipts[0].items[0]?.callId : null).toBe("call-old-A");
+
+    const histWarnings = entries.filter((e) => e.type === "warning");
+    expect(histWarnings.length).toBe(1);
+    expect(histWarnings[0]).toMatchObject({
+      type: "warning",
+      kind: "pending_send_not_dispatched",
+    });
+    const uiWarnings = tab.messages.filter((m) => m.type === "warning");
+    expect(uiWarnings.length).toBe(1);
+    expect(uiWarnings[0]?.type === "warning" ? uiWarnings[0].spokenText : null).toBe("这条没有发出");
+
+    hub.removeClient(tab);
+  });
+
+  test("review4 中1: send_receipt is persisted to history and pushed to UI before TTS completes, then audio is sent by receiptId", async () => {
+    const entries: HistoryEventPayload[] = [];
+    let resolveTts!: (audio: { data: string; mimeType: string } | null) => void;
+    const ttsPromise = new Promise<{ data: string; mimeType: string } | null>((resolve) => {
+      resolveTts = resolve;
+    });
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({
+      cooldownSec: 0,
+      pendingBriefs: new PendingBriefQueue(20),
+      createBridge: factory,
+      history: { append: (e) => entries.push(e) },
+      synthesizeSpeech: () => ttsPromise,
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    await hub.openLiveForClient(tab);
+
+    created[0]!.emit({
+      type: "tool_call",
+      callId: "call-imm",
+      name: "send_to_agent",
+      args: { target: "t4n", message: "run tests" },
+      status: "running",
+    });
+    created[0]!.emit({
+      type: "tool_call",
+      callId: "call-imm",
+      name: "send_to_agent",
+      args: { target: "t4n", message: "run tests" },
+      status: "done",
+      summary: "sent to daily-work Claude",
+      result: { ok: true, pane_id: "t4n", label: "daily-work Claude", sent: "run tests" },
+    });
+
+    // Yield microtask ONLY (TTS is still unresolved!).
+    await Bun.sleep(5);
+
+    // Page and history MUST already have send_receipt immediately without waiting for TTS!
+    const receiptsBeforeTts = tab.messages.filter((m) => m.type === "send_receipt");
+    expect(receiptsBeforeTts.length).toBe(1);
+    expect(receiptsBeforeTts[0]).toMatchObject({
+      type: "send_receipt",
+      receiptId: 1,
+      spokenText: "已发到 daily-work Claude",
+      audio: null,
+      audioPending: true,
+    });
+    const histReceiptsBeforeTts = entries.filter((e) => e.type === "send_receipt");
+    expect(histReceiptsBeforeTts.length).toBe(1);
+
+    // Once TTS finishes, audio is pushed separately keyed by receiptId.
+    resolveTts({ data: "LATE_TTS_PCM", mimeType: "audio/pcm;rate=24000" });
+    await Bun.sleep(10);
+
+    const audioFollowups = tab.messages.filter((m) => m.type === "send_receipt_audio");
+    expect(audioFollowups).toEqual([
+      {
+        type: "send_receipt_audio",
+        receiptId: 1,
+        audio: { data: "LATE_TTS_PCM", mimeType: "audio/pcm;rate=24000" },
+      },
+    ]);
+
+    hub.removeClient(tab);
+  });
+
+  test("review4 中3: blocked brief without decision does not register proposal, and Japanese approvals trigger zero-call fallback", async () => {
+    let clock = 300_000_000;
+    const entries: HistoryEventPayload[] = [];
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({
+      cooldownSec: 0,
+      pendingBriefs: new PendingBriefQueue(20),
+      createBridge: factory,
+      history: { append: (e) => entries.push(e) },
+      now: () => clock,
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    await hub.openLiveForClient(tab);
+
+    // (a) blocked brief with decision: null ("等待网络恢复") -> saying "好的。" must NOT trigger zero-call warning.
+    hub.deliverBrief(
+      makeBrief("t4n", "daily-work Claude 正在等待网络恢复。", {
+        label: "daily-work Claude",
+        status: "blocked",
+        decision: null,
+        timestamp: clock,
+      }),
+    );
+    created[0]!.emit({ type: "transcript", role: "user", text: "好的。" });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "好的，网络恢复后再继续。" });
+    created[0]!.emit({ type: "turn_complete" });
+    await Bun.sleep(10);
+    expect(entries.filter((e) => e.type === "warning").length).toBe(0);
+
+    // (b) Explicit proposal answered in Japanese ("はい、お願いします") with zero send_to_agent calls -> MUST warn!
+    clock += 3_000;
+    hub.deliverBrief(
+      makeBrief("t4n", "修正パッチを適用しますか？", {
+        label: "daily-work Claude",
+        status: "done",
+        decision: "修正パッチを適用しますか？",
+        timestamp: clock,
+      }),
+    );
+    created[0]!.emit({ type: "transcript", role: "user", text: "はい、お願いします。" });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "承知しました。" });
+    created[0]!.emit({ type: "turn_complete" });
+    await Bun.sleep(10);
+
+    const warnings = entries.filter((e) => e.type === "warning");
+    expect(warnings.length).toBe(1);
+    expect(warnings[0]).toMatchObject({ type: "warning", kind: "pending_send_not_dispatched" });
+    expect(tab.messages.some((m) => m.type === "warning" && m.spokenText === "这条没有发出")).toBe(true);
+
+    expect(classifyProposalResponse("はい、お願いします")).toBe("approve");
+    expect(classifyProposalResponse("お願いします。")).toBe("approve");
+    expect(classifyProposalResponse("進めてください")).toBe("approve");
+    expect(classifyProposalResponse("いいえ、やめてください")).toBe("reject");
+    expect(classifyProposalResponse("はい、ちょっと待って")).toBe("other");
+    expect(classifyProposalResponse("はい、おやすみ")).toBe("other");
+
+    hub.removeClient(tab);
+  });
+
+  test("review4 低1: each speakId accepts only one real completion and timeout does not refresh spokenAt", async () => {
+    let clock = 400_000_000;
+    const queue = new PendingBriefQueue(20, () => clock);
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({
+      cooldownSec: 25,
+      pendingBriefs: queue,
+      createBridge: factory,
+      now: () => clock,
+      briefSpeakTimeoutMs: 20,
+      synthesizeSpeech: async () => ({ data: "AUDIO", mimeType: "audio/pcm;rate=24000" }),
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    tab.data.armed = true;
+    tab.data.voiceMode = "standby";
+
+    // (a) Brief spoken at t=0, client never sends brief_tts_done; clock advances 11 minutes before timeout fires.
+    // Timeout advances queue / clears speakingBrief, but MUST NOT refresh spokenAt!
+    await hub.speakBriefsToClient(tab, [
+      makeBrief("t1", "是否部署？", { status: "blocked", decision: "是否部署？", timestamp: clock }),
+    ]);
+    clock += 11 * 60 * 1000;
+    await Bun.sleep(35);
+    expect(tab.data.speakingBrief).toBe(false);
+
+    await hub.openLiveForClient(tab);
+    expect(created[0]!.seededContexts.flat().length).toBe(0);
+
+    // (b) Brief spoken at t0, real completion at t0+5s, then DUPLICATE brief_tts_done for same speakId 11 minutes later
+    // MUST NOT refresh spokenAt to revive an expired brief!
+    hub.enterStandby(tab, "test");
+    tab.data.armed = true;
+    tab.data.voiceMode = "standby";
+    await hub.speakBriefsToClient(tab, [
+      makeBrief("t2", "是否合并？", { status: "blocked", decision: "是否合并？", timestamp: clock }),
+    ]);
+    const speakId = tab.data.activeSpeakId;
+    clock += 5_000;
+    hub.handleBriefTtsDone(tab, speakId);
+
+    clock += 11 * 60 * 1000;
+    hub.handleBriefTtsDone(tab, speakId); // duplicate completion!
+
+    await hub.openLiveForClient(tab);
+    expect(created[1]!.seededContexts.flat().length).toBe(0);
 
     hub.removeClient(tab);
   });

@@ -64,6 +64,10 @@ function isDecisionBrief(brief: Pick<AgentBrief, "status" | "decision">): boolea
   return brief.status === "blocked" || Boolean(brief.decision?.trim());
 }
 
+function hasExplicitProposal(brief: Pick<AgentBrief, "decision">): boolean {
+  return Boolean(brief.decision?.trim());
+}
+
 /**
  * Bounded, pane-deduplicated queue for briefs generated while no client is active or armed in standby.
  * Newer briefs for the same pane supersede older ones of the same urgency class, while never letting
@@ -173,6 +177,7 @@ export interface InFlightSendCall {
   target: string;
   message?: string;
   startedAt: number;
+  pendingSendId?: string;
 }
 
 export interface ActiveProposal {
@@ -191,6 +196,7 @@ export interface PendingSendRequest {
   proposalSummary: string;
   userText: string;
   createdAt: number;
+  boundCallIds: string[];
   called: boolean;
 }
 
@@ -228,19 +234,19 @@ export function formatSendReceiptSpeech(items: readonly SendReceiptItem[]): stri
 }
 
 const SLEEP_OR_EXIT_RE =
-  /(?:退下|退一下|休息|挂了|先这样|就这样|拜拜|\b(?:sleep|bye|goodbye|that's all|stop listening)\b)/i;
+  /(?:退下|退一下|休息|挂了|先这样|就这样|拜拜|おやすみ|終了|もういい|これで終わり|また後で|待機して|休んで|\b(?:sleep|bye|goodbye|that's all|stop listening)\b)/i;
 
 const PROPOSAL_REJECT_RE =
-  /(?:不要|不用|不行|不同意|先别|别发|别改|别修|别动|算了|取消|跳过|不改了|不修了|不发了|不合并|\b(?:no|nope|nah|don't|do not|cancel|skip|reject|never\s*mind)\b)/i;
+  /(?:不要|不用|不行|不同意|先别|别发|别改|别修|别动|算了|取消|跳过|不改了|不修了|不发了|不合并|いいえ|いや|だめ|ダメ|やめて|やめる|やめよう|中止|キャンセル|結構です|いらない|送らないで|しないで|やらないで|マージしないで|後にして|スキップ|\b(?:no|nope|nah|don't|do not|cancel|skip|reject|never\s*mind)\b)/i;
 
 const PROPOSAL_NON_APPROVAL_RE =
-  /(?:[?？]|暂停|等等|等一下|先等等|稍等|我自己|我先看|我知道了|知道了|明白|理解|为什么|什么|怎么|哪[个里些]|多少|[吗呢](?:$|[。！!，,、\s])|\b(?:wait|hold on|why|what|how|which|myself)\b)/i;
+  /(?:[?？]|暂停|等等|等一下|先等等|稍等|我自己|我先看|我知道了|知道了|明白|理解|为什么|什么|怎么|哪[个里些]|多少|[吗呢](?:$|[。！!，,、\s])|待って|自分で|後で確認|なぜ|なんで|どうして|(?:ですか|ますか|でしょうか|かな)(?:$|[。！!、,\s])|\b(?:wait|hold on|why|what|how|which|myself)\b)/i;
 
 const PROPOSAL_EXACT_APPROVAL_RE =
-  /^(?:好|好的|好啊|好呀|好吧|行|行的|行吧|可以|可以的|可以吧|同意|没问题|没问题啊|确认|批准|准了|嗯|嗯好|嗯好的|就这么办|按这个办|照办|开始|开始吧|执行|执行吧|继续|继续吧|发吧|发过去|发过去吧|发给[它他]吧?|去改|去改吧|去修改|去修改吧|去修|去修吧|去执行|去执行吧|去做|去做吧|合并|合并吧|改吧|修吧|弄吧|办吧|安排|安排吧|yes|yeah|yep|yup|ok|okay|sure|go ahead|do it|approve|approved|proceed|confirm|confirmed|send it|sounds good|let's do it|please proceed)$/i;
+  /^(?:好|好的|好啊|好呀|好吧|行|行的|行吧|可以|可以的|可以吧|同意|没问题|没问题啊|确认|批准|准了|嗯|嗯好|嗯好的|就这么办|按这个办|照办|开始|开始吧|执行|执行吧|继续|继续吧|发吧|发过去|发过去吧|发给[它他]吧?|去改|去改吧|去修改|去修改吧|去修|去修吧|去执行|去执行吧|去做|去做吧|合并|合并吧|改吧|修吧|弄吧|办吧|安排|安排吧|はい|ええ|うん|了解|承知|承知しました|オッケー|オーケー|お願い|お願いします|よろしく|よろしくお願いします|進めて|進めてください|実行して|実行してください|送って|送ってください|送信して|送信してください|修正して|修正してください|直して|直してください|やって|やってください|それでいい|それでいいです|それでお願い|それでお願いします|大丈夫|大丈夫です|問題ない|問題ないです|問題ありません|承認|承認します|賛成|賛成です|同意します|いいよ|いいです|いいですよ|マージして|マージしてください|yes|yeah|yep|yup|ok|okay|sure|go ahead|do it|approve|approved|proceed|confirm|confirmed|send it|sounds good|let's do it|please proceed)$/i;
 
 const PROPOSAL_LEAD_APPROVAL_RE =
-  /^(?:(?:好|好的|行|可以|同意|没问题|确认|批准|嗯)(?:[，,、\s]|$)|(?:yes|yeah|yep|ok|okay|sure|go ahead|approved?)\b|(?:去修改|去修|去改|去执行|去做|发过去|发给[它他]|直接合并|直接改|直接修|开始修改|开始执行|合并吧|执行吧|修改吧|发吧))/i;
+  /^(?:(?:好|好的|行|可以|同意|没问题|确认|批准|嗯|はい|ええ|うん|了解|承知しました|承知|オッケー|オーケー|大丈夫です?|問題ないです?|問題ありません|賛成です?|いいよ|いいですよ?)(?:[，,、\s]|$)|(?:yes|yeah|yep|ok|okay|sure|go ahead|approved?)\b|(?:去修改|去修|去改|去执行|去做|发过去|发给[它他]|直接合并|直接改|直接修|开始修改|开始执行|合并吧|执行吧|修改吧|发吧|お願い(?:します)?|よろしく(?:お願いします)?|進めて(?:ください)?|実行して(?:ください)?|送って(?:ください)?|送信して(?:ください)?|修正して(?:ください)?|直して(?:ください)?|マージして(?:ください)?|それでお願い(?:します)?))/i;
 
 export function classifyProposalResponse(text: string): "approve" | "reject" | "other" {
   const raw = text.trim();
@@ -459,6 +465,12 @@ export type ServerMessage =
       items: SendReceiptItem[];
       spokenText: string;
       audio: TtsAudio | null;
+      audioPending?: boolean;
+    }
+  | {
+      type: "send_receipt_audio";
+      receiptId: number;
+      audio: TtsAudio | null;
     }
   | {
       type: "warning";
@@ -583,6 +595,7 @@ export class VoiceCoordinator {
       proposalSummary: req.proposalSummary,
       userText: req.userText,
       createdAt: this.now(),
+      boundCallIds: [],
       called: false,
     };
     ws.data.pendingSend = pending;
@@ -596,12 +609,12 @@ export class VoiceCoordinator {
   ): void {
     for (let i = briefs.length - 1; i >= 0; i--) {
       const b = briefs[i]!;
-      if (isDecisionBrief(b)) {
+      if (hasExplicitProposal(b)) {
         ws.data.activeProposal = {
           id: `prop-${++ws.data.nextProposalSeq}`,
           paneId: b.paneId,
           label: b.label,
-          summary: b.decision?.trim() || b.headline || b.spoken,
+          summary: b.decision!.trim(),
           createdAt,
         };
         return;
@@ -656,6 +669,20 @@ export class VoiceCoordinator {
       if (!callId) {
         callId = `send-${++ws.data.nextFallbackSendCallSeq}`;
       }
+    }
+
+    if (inFlight) {
+      if (inFlight.pendingSendId && ws.data.pendingSend?.id === inFlight.pendingSendId) {
+        ws.data.pendingSend.called = true;
+      }
+    } else {
+      if (ws.data.pendingSend) {
+        if (!ws.data.pendingSend.boundCallIds.includes(callId)) {
+          ws.data.pendingSend.boundCallIds.push(callId);
+        }
+        ws.data.pendingSend.called = true;
+      }
+      ws.data.activeProposal = null;
     }
 
     const ok = event.status === "done" && event.result?.["ok"] === true;
@@ -733,31 +760,41 @@ export class VoiceCoordinator {
 
     const receiptId = ++ws.data.nextReceiptId;
     const spokenText = formatSendReceiptSpeech(items);
+    const audioPending = Boolean(this.synthesizeSpeech && spokenText);
+
+    this.history?.append({
+      type: "send_receipt",
+      receiptId,
+      items,
+      spokenText,
+      ttsEngine: audioPending ? "gemini" : "browser_fallback",
+    });
+    if (this.clients.has(ws)) {
+      this.send(ws, {
+        type: "send_receipt",
+        receiptId,
+        items,
+        spokenText,
+        audio: null,
+        audioPending,
+      });
+    }
+
+    if (!audioPending) return;
 
     ws.data.receiptDispatchChain = ws.data.receiptDispatchChain
       .then(async () => {
         if (!this.clients.has(ws)) return;
         let audio: TtsAudio | null = null;
-        if (this.synthesizeSpeech && spokenText) {
-          try {
-            audio = await this.synthesizeSpeech(spokenText);
-          } catch {
-            audio = null;
-          }
+        try {
+          audio = await this.synthesizeSpeech!(spokenText);
+        } catch {
+          audio = null;
         }
         if (!this.clients.has(ws)) return;
-        this.history?.append({
-          type: "send_receipt",
-          receiptId,
-          items,
-          spokenText,
-          ttsEngine: audio ? "gemini" : "browser_fallback",
-        });
         this.send(ws, {
-          type: "send_receipt",
+          type: "send_receipt_audio",
           receiptId,
-          items,
-          spokenText,
           audio,
         });
       })
@@ -987,7 +1024,7 @@ export class VoiceCoordinator {
         ws.data.recentSpokenBriefs = [];
         for (let i = freshEntries.length - 1; i >= 0; i--) {
           const entry = freshEntries[i]!;
-          if (isDecisionBrief(entry.brief)) {
+          if (hasExplicitProposal(entry.brief)) {
             this.setActiveProposalFromBriefs(ws, [entry.brief], entry.spokenAt);
             break;
           }
@@ -1013,7 +1050,7 @@ export class VoiceCoordinator {
     ws.data.speakTimeoutTimer = setTimeout(() => {
       if (ws.data.activeSpeakId !== speakId || !ws.data.speakingBrief) return;
       console.warn(`[whistle] brief TTS completion timed out (speakId=${speakId}) — advancing backlog`);
-      this.handleBriefTtsDone(ws, speakId);
+      this.finishBriefTts(ws, speakId, true);
     }, this.briefSpeakTimeoutMs);
 
     let spokenText: string;
@@ -1092,18 +1129,24 @@ export class VoiceCoordinator {
   }
 
   handleBriefTtsDone(ws: VoiceClient, speakId: number): void {
-    if (!this.clients.has(ws) || ws.data.activeSpeakId !== speakId) return;
-    const finishedAt = this.now();
-    for (const entry of ws.data.recentSpokenBriefs) {
-      if (entry.speakId === speakId) {
-        entry.spokenAt = finishedAt;
-      }
-    }
+    this.finishBriefTts(ws, speakId, false);
+  }
+
+  private finishBriefTts(ws: VoiceClient, speakId: number, timedOut: boolean): void {
+    if (!this.clients.has(ws) || !ws.data.speakingBrief || ws.data.activeSpeakId !== speakId) return;
     if (ws.data.speakTimeoutTimer) {
       clearTimeout(ws.data.speakTimeoutTimer);
       ws.data.speakTimeoutTimer = null;
     }
     ws.data.speakingBrief = false;
+    if (!timedOut) {
+      const finishedAt = this.now();
+      for (const entry of ws.data.recentSpokenBriefs) {
+        if (entry.speakId === speakId) {
+          entry.spokenAt = finishedAt;
+        }
+      }
+    }
 
     if (ws.data.voiceMode !== "standby" || ws.data.connecting || ws.data.bridge?.isOpen()) {
       return;
@@ -1172,11 +1215,14 @@ export class VoiceCoordinator {
         this.flushTranscripts(ws);
         ws.data.activeToolCount += 1;
         if (event.name === "send_to_agent") {
+          const callId = event.callId?.trim() || `send-${++ws.data.nextFallbackSendCallSeq}`;
+          let boundPendingSendId: string | undefined;
           if (ws.data.pendingSend) {
+            boundPendingSendId = ws.data.pendingSend.id;
+            ws.data.pendingSend.boundCallIds.push(callId);
             ws.data.pendingSend.called = true;
           }
           ws.data.activeProposal = null;
-          const callId = event.callId?.trim() || `send-${++ws.data.nextFallbackSendCallSeq}`;
           const target = typeof event.args["target"] === "string" ? event.args["target"].trim() : "";
           const message = typeof event.args["message"] === "string" ? event.args["message"].trim() : undefined;
           ws.data.inFlightSendCalls.set(callId, {
@@ -1184,6 +1230,7 @@ export class VoiceCoordinator {
             target,
             ...(message ? { message } : {}),
             startedAt: this.now(),
+            ...(boundPendingSendId ? { pendingSendId: boundPendingSendId } : {}),
           });
         }
         if (event.name !== "sleep_companion") {
@@ -1192,10 +1239,6 @@ export class VoiceCoordinator {
       } else {
         ws.data.activeToolCount = Math.max(0, ws.data.activeToolCount - 1);
         if (event.name === "send_to_agent") {
-          if (ws.data.pendingSend) {
-            ws.data.pendingSend.called = true;
-          }
-          ws.data.activeProposal = null;
           this.handleSendToAgentResult(ws, event);
         }
         this.history?.append({

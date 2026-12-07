@@ -951,4 +951,111 @@ describe("public/index.html call startup cancellation and mic lifecycle", () => 
     h.spokenUtterances[0]?.onend?.();
     expect(h.state.receiptSpeaking).toBe(false);
   });
+
+  test("review4 中1 & 中2: deferred receipt audio plays by receiptId, and standby brief vs receipt playback are mutually exclusive in both directions", async () => {
+    // (a) 中1: send_receipt with audioPending=true renders immediately, then send_receipt_audio starts playback by receiptId.
+    const h0 = createBrowserHarness();
+    h0.receive({ type: "remote_command", action: "start" });
+    await Bun.sleep(5);
+    h0.resolveMic();
+    await Bun.sleep(10);
+    h0.receive({ type: "live_ready", model: "gemini-4-live", resumed: false });
+
+    h0.receive({
+      type: "send_receipt",
+      receiptId: 9,
+      items: [{ callId: "c-9", target: "t4n", paneId: "t4n", label: "daily-work Claude", ok: true }],
+      spokenText: "已发到 daily-work Claude",
+      audio: null,
+      audioPending: true,
+    });
+    await Bun.sleep(5);
+
+    const banner0 = h0.getEl("stream").children.find((c) => c.className.startsWith("receipt-banner"));
+    expect(banner0?.textContent).toContain("已发到 daily-work Claude");
+    expect(h0.state.receiptSpeaking).toBe(false);
+    expect(h0.bufferSources.length).toBe(0);
+    expect(h0.spokenUtterances.length).toBe(0);
+
+    h0.receive({
+      type: "send_receipt_audio",
+      receiptId: 9,
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+    expect(h0.state.receiptSpeaking).toBe(true);
+    expect(h0.bufferSources.length).toBe(1);
+    h0.bufferSources[0]!.onended?.();
+    expect(h0.state.receiptSpeaking).toBe(false);
+
+    // (b) 中2 Direction A: receipt playing in standby -> speak_brief arrives -> brief WAITS until receipt ends!
+    const h1 = createBrowserHarness();
+    h1.state.callPhase = "standby";
+    h1.state.voiceMode = "standby";
+
+    h1.receive({
+      type: "send_receipt",
+      receiptId: 1,
+      items: [{ callId: "c-1", target: "t1", paneId: "t1", label: "api Claude", ok: true }],
+      spokenText: "已发到 api Claude",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+    expect(h1.state.receiptSpeaking).toBe(true);
+    expect(h1.bufferSources.length).toBe(1);
+
+    h1.receive({
+      type: "speak_brief",
+      speakId: 1,
+      brief: { paneId: "t2", label: "web Claude", status: "done", spoken: "测试通过" },
+      spokenText: "测试通过",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 5000,
+    });
+    await Bun.sleep(5);
+    expect(h1.state.briefSpeaking).toBe(false);
+    expect(h1.bufferSources.length).toBe(1);
+
+    // Once receipt finishes, deferred standby brief begins playing!
+    h1.bufferSources[0]!.onended?.();
+    await Bun.sleep(5);
+    expect(h1.state.receiptSpeaking).toBe(false);
+    expect(h1.state.briefSpeaking).toBe(true);
+    expect(h1.bufferSources.length).toBe(2);
+
+    // (c) 中2 Direction B: standby brief playing -> receipt arrives (queued) -> manual connect stops brief -> queued receipt starts!
+    const h2 = createBrowserHarness();
+    h2.state.callPhase = "standby";
+    h2.state.voiceMode = "standby";
+
+    h2.receive({
+      type: "speak_brief",
+      speakId: 2,
+      brief: { paneId: "t2", label: "web Claude", status: "done", spoken: "正在播简报" },
+      spokenText: "正在播简报",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 5000,
+    });
+    await Bun.sleep(5);
+    expect(h2.state.briefSpeaking).toBe(true);
+    expect(h2.bufferSources.length).toBe(1);
+
+    h2.receive({
+      type: "send_receipt",
+      receiptId: 2,
+      items: [{ callId: "c-2", target: "t1", paneId: "t1", label: "api Claude", ok: true }],
+      spokenText: "已发到 api Claude",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+    expect(h2.state.receiptSpeaking).toBe(false);
+    expect(h2.bufferSources.length).toBe(1);
+
+    // Manual connect stops brief and stays quiet -> queued receipt MUST start playing!
+    h2.receive({ type: "remote_command", action: "start" });
+    await Bun.sleep(5);
+    expect(h2.state.briefSpeaking).toBe(false);
+    expect(h2.state.receiptSpeaking).toBe(true);
+    expect(h2.bufferSources.length).toBe(2);
+  });
 });
