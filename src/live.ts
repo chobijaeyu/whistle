@@ -666,9 +666,8 @@ export class LiveBridge {
         if (!target || !message) {
           const reason = "target and message are required";
           result = { ok: false, target, reason, error: reason };
-          if (this.closed) return;
           this.emit({ type: "tool_call", callId: id, name, args, status: "error", summary: reason, result });
-          if (epoch === this.sessionEpoch && this.session) {
+          if (epoch === this.sessionEpoch && this.session && !this.closed) {
             this.session.sendToolResponse({
               functionResponses: [{ id, name, response: result }],
             });
@@ -700,12 +699,10 @@ export class LiveBridge {
         throw new Error(`Unknown tool: ${name}`);
       }
 
-      if (this.closed) return;
-      if (name !== "send_to_agent" && epoch !== this.sessionEpoch) return;
+      if (name !== "send_to_agent" && (this.closed || epoch !== this.sessionEpoch)) return;
       this.emit({ type: "tool_call", callId: id, name, args, status: "done", summary, result });
     } catch (err) {
-      if (this.closed) return;
-      if (name !== "send_to_agent" && epoch !== this.sessionEpoch) return;
+      if (name !== "send_to_agent" && (this.closed || epoch !== this.sessionEpoch)) return;
       if ((name === "send_to_agent" || name === "read_agent_detail") && err instanceof AgentTargetError) {
         result =
           err.reason === "ambiguous"

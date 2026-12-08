@@ -47,6 +47,11 @@ export type HistoryEventPayload =
         reason?: string;
       }>;
       spokenText: string;
+      ttsEngine?: "gemini" | "browser_fallback";
+    }
+  | {
+      type: "send_receipt_audio";
+      receiptId: number;
       ttsEngine: "gemini" | "browser_fallback";
     }
   | {

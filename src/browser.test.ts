@@ -1058,4 +1058,131 @@ describe("public/index.html call startup cancellation and mic lifecycle", () => 
     expect(h2.state.receiptSpeaking).toBe(true);
     expect(h2.bufferSources.length).toBe(2);
   });
+
+  test("review5 2 & 3: multiple deferred standby briefs queue by speakId without overwriting, and late receipt audio plays once after speechSynthesis error", async () => {
+    // (a) Item 2: while receipt is playing, speakId=1 and speakId=2 arrive -> both play in order and send brief_tts_done!
+    const h = createBrowserHarness();
+    h.state.callPhase = "standby";
+    h.state.voiceMode = "standby";
+
+    h.receive({
+      type: "send_receipt",
+      receiptId: 1,
+      items: [{ callId: "c-1", target: "t1", paneId: "t1", label: "api Claude", ok: true }],
+      spokenText: "已发到 api Claude",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+    expect(h.state.receiptSpeaking).toBe(true);
+    expect(h.bufferSources.length).toBe(1);
+
+    h.receive({
+      type: "speak_brief",
+      speakId: 1,
+      brief: { paneId: "t1", label: "api Claude", status: "done", spoken: "第一条简报" },
+      spokenText: "第一条简报",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 5000,
+    });
+    h.receive({
+      type: "speak_brief",
+      speakId: 2,
+      brief: { paneId: "t2", label: "web Claude", status: "done", spoken: "第二条简报" },
+      spokenText: "第二条简报",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 5000,
+    });
+    await Bun.sleep(5);
+    expect(h.state.briefSpeaking).toBe(false);
+    expect(h.bufferSources.length).toBe(1);
+
+    // Receipt ends -> brief 1 starts.
+    h.bufferSources[0]!.onended?.();
+    await Bun.sleep(5);
+    expect(h.state.briefSpeaking).toBe(true);
+    expect(h.bufferSources.length).toBe(2);
+
+    // Brief 1 ends -> sends brief_tts_done(1) and immediately starts brief 2!
+    h.bufferSources[1]!.onended?.();
+    await Bun.sleep(5);
+    expect(h.sentMessages).toContainEqual({ type: "brief_tts_done", speakId: 1 });
+    expect(h.state.briefSpeaking).toBe(true);
+    expect(h.bufferSources.length).toBe(3);
+
+    // Brief 2 ends -> sends brief_tts_done(2)!
+    h.bufferSources[2]!.onended?.();
+    await Bun.sleep(5);
+    expect(h.sentMessages).toContainEqual({ type: "brief_tts_done", speakId: 2 });
+
+    // (b) Item 3: fallback speechSynthesis errors -> late valid send_receipt_audio plays ONCE!
+    const h2 = createBrowserHarness();
+    h2.receive({ type: "remote_command", action: "start" });
+    await Bun.sleep(5);
+    h2.resolveMic();
+    await Bun.sleep(10);
+    h2.receive({ type: "live_ready", model: "gemini-4-live", resumed: false });
+
+    h2.receive({
+      type: "send_receipt",
+      receiptId: 5,
+      items: [{ callId: "c-5", target: "t1", paneId: "t1", label: "api Claude", ok: true }],
+      spokenText: "已发到 api Claude",
+      audio: null,
+      audioPending: true,
+      audioFallbackMs: 20,
+    });
+    await Bun.sleep(35);
+    // Fallback timer triggered browser speechSynthesis.
+    expect(h2.spokenUtterances.length).toBe(1);
+    expect(h2.bufferSources.length).toBe(0);
+
+    // Browser speechSynthesis fails (onerror).
+    h2.spokenUtterances[0]!.onerror?.();
+    await Bun.sleep(5);
+    expect(h2.state.receiptSpeaking).toBe(false);
+
+    // Late valid audio arrives for receiptId 5 -> MUST play once!
+    h2.receive({
+      type: "send_receipt_audio",
+      receiptId: 5,
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+    expect(h2.bufferSources.length).toBe(1);
+    expect(h2.state.receiptSpeaking).toBe(true);
+    h2.bufferSources[0]!.onended?.();
+    expect(h2.state.receiptSpeaking).toBe(false);
+
+    // Duplicate send_receipt_audio for receiptId 5 -> must NOT replay!
+    h2.receive({
+      type: "send_receipt_audio",
+      receiptId: 5,
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+    expect(h2.bufferSources.length).toBe(1);
+
+    // Contrast: when speechSynthesis fallback SUCCEEDS (onend), late audio must NOT replay.
+    h2.receive({
+      type: "send_receipt",
+      receiptId: 6,
+      items: [{ callId: "c-6", target: "t1", paneId: "t1", label: "api Claude", ok: true }],
+      spokenText: "已发到 api Claude",
+      audio: null,
+      audioPending: true,
+      audioFallbackMs: 20,
+    });
+    await Bun.sleep(35);
+    expect(h2.spokenUtterances.length).toBe(2);
+    h2.spokenUtterances[1]!.onend?.();
+    await Bun.sleep(5);
+
+    h2.receive({
+      type: "send_receipt_audio",
+      receiptId: 6,
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+    expect(h2.bufferSources.length).toBe(1);
+  });
 });

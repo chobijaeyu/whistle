@@ -64,8 +64,14 @@ function isDecisionBrief(brief: Pick<AgentBrief, "status" | "decision">): boolea
   return brief.status === "blocked" || Boolean(brief.decision?.trim());
 }
 
-function hasExplicitProposal(brief: Pick<AgentBrief, "decision">): boolean {
-  return Boolean(brief.decision?.trim());
+const PLACEHOLDER_DECISIONS = new Set(["等待确认", "需要查看详情"]);
+
+function hasExplicitProposal(brief: Pick<AgentBrief, "decision" | "model">): boolean {
+  const decision = brief.decision?.trim();
+  if (!decision) return false;
+  if (PLACEHOLDER_DECISIONS.has(decision)) return false;
+  if (brief.model === "none" || brief.model.endsWith("(fallback)")) return false;
+  return true;
 }
 
 /**
@@ -206,6 +212,13 @@ export interface RecentSpokenBrief {
   speakId?: number;
 }
 
+export interface PendingBriefPlayback {
+  speakId: number;
+  briefs: AgentBrief[];
+  queueAdvanced: boolean;
+  completedAt: number | null;
+}
+
 export function formatSendFailureReason(reason?: string): string {
   const trimmed = reason?.trim();
   if (!trimmed) return "未知原因";
@@ -233,30 +246,19 @@ export function formatSendReceiptSpeech(items: readonly SendReceiptItem[]): stri
     .join("；");
 }
 
-const SLEEP_OR_EXIT_RE =
-  /(?:退下|退一下|休息|挂了|先这样|就这样|拜拜|おやすみ|終了|もういい|これで終わり|また後で|待機して|休んで|\b(?:sleep|bye|goodbye|that's all|stop listening)\b)/i;
-
 const PROPOSAL_REJECT_RE =
-  /(?:不要|不用|不行|不同意|先别|别发|别改|别修|别动|算了|取消|跳过|不改了|不修了|不发了|不合并|いいえ|いや|だめ|ダメ|やめて|やめる|やめよう|中止|キャンセル|結構です|いらない|送らないで|しないで|やらないで|マージしないで|後にして|スキップ|\b(?:no|nope|nah|don't|do not|cancel|skip|reject|never\s*mind)\b)/i;
-
-const PROPOSAL_NON_APPROVAL_RE =
-  /(?:[?？]|暂停|等等|等一下|先等等|稍等|我自己|我先看|我知道了|知道了|明白|理解|为什么|什么|怎么|哪[个里些]|多少|[吗呢](?:$|[。！!，,、\s])|待って|自分で|後で確認|なぜ|なんで|どうして|(?:ですか|ますか|でしょうか|かな)(?:$|[。！!、,\s])|\b(?:wait|hold on|why|what|how|which|myself)\b)/i;
+  /(?:不要|不用|不行|不同意|先别|别发|别改|别修|别动|算了|取消|跳过|不改了|不修了|不发了|不合并)/;
 
 const PROPOSAL_EXACT_APPROVAL_RE =
-  /^(?:好|好的|好啊|好呀|好吧|行|行的|行吧|可以|可以的|可以吧|同意|没问题|没问题啊|确认|批准|准了|嗯|嗯好|嗯好的|就这么办|按这个办|照办|开始|开始吧|执行|执行吧|继续|继续吧|发吧|发过去|发过去吧|发给[它他]吧?|去改|去改吧|去修改|去修改吧|去修|去修吧|去执行|去执行吧|去做|去做吧|合并|合并吧|改吧|修吧|弄吧|办吧|安排|安排吧|はい|ええ|うん|了解|承知|承知しました|オッケー|オーケー|お願い|お願いします|よろしく|よろしくお願いします|進めて|進めてください|実行して|実行してください|送って|送ってください|送信して|送信してください|修正して|修正してください|直して|直してください|やって|やってください|それでいい|それでいいです|それでお願い|それでお願いします|大丈夫|大丈夫です|問題ない|問題ないです|問題ありません|承認|承認します|賛成|賛成です|同意します|いいよ|いいです|いいですよ|マージして|マージしてください|yes|yeah|yep|yup|ok|okay|sure|go ahead|do it|approve|approved|proceed|confirm|confirmed|send it|sounds good|let's do it|please proceed)$/i;
-
-const PROPOSAL_LEAD_APPROVAL_RE =
-  /^(?:(?:好|好的|行|可以|同意|没问题|确认|批准|嗯|はい|ええ|うん|了解|承知しました|承知|オッケー|オーケー|大丈夫です?|問題ないです?|問題ありません|賛成です?|いいよ|いいですよ?)(?:[，,、\s]|$)|(?:yes|yeah|yep|ok|okay|sure|go ahead|approved?)\b|(?:去修改|去修|去改|去执行|去做|发过去|发给[它他]|直接合并|直接改|直接修|开始修改|开始执行|合并吧|执行吧|修改吧|发吧|お願い(?:します)?|よろしく(?:お願いします)?|進めて(?:ください)?|実行して(?:ください)?|送って(?:ください)?|送信して(?:ください)?|修正して(?:ください)?|直して(?:ください)?|マージして(?:ください)?|それでお願い(?:します)?))/i;
+  /^(?:好|好的|好啊|好呀|好吧|行|行的|行吧|可以|可以的|可以吧|同意|没问题|确认|批准|就这么办|照办|开始吧|执行吧|继续吧|发吧|发过去|发过去吧|发给[它他]吧?|去改|去改吧|去修改|去修改吧|去修|去修吧|去执行|去执行吧|去做吧|合并吧|改吧|修吧)$/;
 
 export function classifyProposalResponse(text: string): "approve" | "reject" | "other" {
   const raw = text.trim();
-  if (!raw) return "other";
-  if (SLEEP_OR_EXIT_RE.test(raw)) return "other";
+  if (!raw || /[?？]/.test(raw)) return "other";
   if (PROPOSAL_REJECT_RE.test(raw)) return "reject";
-  if (PROPOSAL_NON_APPROVAL_RE.test(raw)) return "other";
-  const normalized = raw.replace(/[。！？!?.，,、\s]+$/g, "").trim();
+  const normalized = raw.replace(/[。！!，,、.\s]+$/g, "").trim();
   if (!normalized) return "other";
-  if (PROPOSAL_EXACT_APPROVAL_RE.test(normalized) || PROPOSAL_LEAD_APPROVAL_RE.test(normalized)) {
+  if (PROPOSAL_EXACT_APPROVAL_RE.test(normalized)) {
     return "approve";
   }
   return "other";
@@ -278,6 +280,7 @@ export interface ClientSocketData {
   sleepTimer: ReturnType<typeof setTimeout> | null;
   activeToolCount: number;
   recentSpokenBriefs: RecentSpokenBrief[];
+  spokenBriefRecords: Map<number, PendingBriefPlayback>;
   speakingBrief: boolean;
   activeSpeakId: number;
   speakTimeoutTimer: ReturnType<typeof setTimeout> | null;
@@ -318,6 +321,7 @@ export function createClientSocketData(pace: SpeechPace, lastActiveSeq = 0): Cli
     sleepTimer: null,
     activeToolCount: 0,
     recentSpokenBriefs: [],
+    spokenBriefRecords: new Map(),
     speakingBrief: false,
     activeSpeakId: 0,
     speakTimeoutTimer: null,
@@ -571,16 +575,16 @@ export class VoiceCoordinator {
     this.clients.add(ws);
   }
 
-  private resetSendState(ws: VoiceClient): void {
-    if (ws.data.receiptFlushTimer) {
-      clearTimeout(ws.data.receiptFlushTimer);
-      ws.data.receiptFlushTimer = null;
-    }
-    ws.data.inFlightSendCalls.clear();
-    ws.data.pendingReceiptItems = [];
-    ws.data.receiptBatchScheduled = false;
+  private clearProposalState(ws: VoiceClient): void {
     ws.data.activeProposal = null;
     ws.data.pendingSend = null;
+  }
+
+  private settleReceiptsOnSessionEnd(ws: VoiceClient): void {
+    this.clearProposalState(ws);
+    if (ws.data.pendingReceiptItems.length > 0) {
+      this.flushPendingReceipts(ws);
+    }
   }
 
   registerPendingSend(
@@ -732,7 +736,7 @@ export class VoiceCoordinator {
         ws.data.receiptBatchScheduled = true;
         queueMicrotask(() => {
           ws.data.receiptBatchScheduled = false;
-          if (this.clients.has(ws) && ws.data.inFlightSendCalls.size === 0 && ws.data.pendingReceiptItems.length > 0) {
+          if (ws.data.inFlightSendCalls.size === 0 && ws.data.pendingReceiptItems.length > 0) {
             this.flushPendingReceipts(ws);
           }
         });
@@ -743,7 +747,7 @@ export class VoiceCoordinator {
     if (!ws.data.receiptFlushTimer) {
       ws.data.receiptFlushTimer = setTimeout(() => {
         ws.data.receiptFlushTimer = null;
-        if (this.clients.has(ws) && ws.data.pendingReceiptItems.length > 0) {
+        if (ws.data.pendingReceiptItems.length > 0) {
           this.flushPendingReceipts(ws);
         }
       }, this.receiptBatchWaitMs);
@@ -760,16 +764,17 @@ export class VoiceCoordinator {
 
     const receiptId = ++ws.data.nextReceiptId;
     const spokenText = formatSendReceiptSpeech(items);
-    const audioPending = Boolean(this.synthesizeSpeech && spokenText);
+    const clientConnected = this.clients.has(ws);
+    const audioPending = Boolean(clientConnected && this.synthesizeSpeech && spokenText);
 
     this.history?.append({
       type: "send_receipt",
       receiptId,
       items,
       spokenText,
-      ttsEngine: audioPending ? "gemini" : "browser_fallback",
+      ...(!audioPending ? { ttsEngine: "browser_fallback" as const } : {}),
     });
-    if (this.clients.has(ws)) {
+    if (clientConnected) {
       this.send(ws, {
         type: "send_receipt",
         receiptId,
@@ -792,6 +797,11 @@ export class VoiceCoordinator {
           audio = null;
         }
         if (!this.clients.has(ws)) return;
+        this.history?.append({
+          type: "send_receipt_audio",
+          receiptId,
+          ttsEngine: audio ? "gemini" : "browser_fallback",
+        });
         this.send(ws, {
           type: "send_receipt_audio",
           receiptId,
@@ -856,7 +866,14 @@ export class VoiceCoordinator {
 
   removeClient(ws: VoiceClient): void {
     this.flushTranscripts(ws);
-    this.resetSendState(ws);
+    if (this.clients.delete(ws)) {
+      addUsage(this.archivedUsage, ws.data.usageTracker.snapshot());
+    }
+    this.settleReceiptsOnSessionEnd(ws);
+    if (ws.data.receiptFlushTimer) {
+      clearTimeout(ws.data.receiptFlushTimer);
+      ws.data.receiptFlushTimer = null;
+    }
     this.clearTimers(ws);
     ws.data.liveGen += 1;
     ws.data.connecting = false;
@@ -865,9 +882,6 @@ export class VoiceCoordinator {
       const old = ws.data.bridge;
       ws.data.bridge = null;
       old.close();
-    }
-    if (this.clients.delete(ws)) {
-      addUsage(this.archivedUsage, ws.data.usageTracker.snapshot());
     }
   }
 
@@ -914,6 +928,8 @@ export class VoiceCoordinator {
       ws.data.speakTimeoutTimer = null;
     }
     if (ws.data.speakingBrief) {
+      const activeRecord = ws.data.spokenBriefRecords.get(ws.data.activeSpeakId);
+      if (activeRecord) activeRecord.queueAdvanced = true;
       ws.data.speakingBrief = false;
       ws.data.activeSpeakId += 1;
     }
@@ -938,7 +954,7 @@ export class VoiceCoordinator {
 
   enterStandby(ws: VoiceClient, reason?: string): void {
     this.flushTranscripts(ws);
-    this.resetSendState(ws);
+    this.settleReceiptsOnSessionEnd(ws);
     this.clearTimers(ws);
     ws.data.activeToolCount = 0;
     ws.data.connecting = false;
@@ -1101,9 +1117,16 @@ export class VoiceCoordinator {
       return false;
     }
 
-    const spokenAt = this.now();
-    for (const brief of sorted) {
-      this.recordRecentSpokenBrief(ws, brief, spokenAt, speakId);
+    ws.data.spokenBriefRecords.set(speakId, {
+      speakId,
+      briefs: sorted,
+      queueAdvanced: false,
+      completedAt: null,
+    });
+    while (ws.data.spokenBriefRecords.size > 20) {
+      const oldestKey = ws.data.spokenBriefRecords.keys().next().value;
+      if (oldestKey === undefined) break;
+      ws.data.spokenBriefRecords.delete(oldestKey);
     }
 
     this.history?.append({
@@ -1133,20 +1156,31 @@ export class VoiceCoordinator {
   }
 
   private finishBriefTts(ws: VoiceClient, speakId: number, timedOut: boolean): void {
-    if (!this.clients.has(ws) || !ws.data.speakingBrief || ws.data.activeSpeakId !== speakId) return;
+    if (!this.clients.has(ws)) return;
+    const record = ws.data.spokenBriefRecords.get(speakId);
+
+    if (!timedOut && record && record.completedAt === null) {
+      const finishedAt = this.now();
+      record.completedAt = finishedAt;
+      for (const brief of record.briefs) {
+        this.recordRecentSpokenBrief(ws, brief, finishedAt, speakId);
+      }
+    }
+
+    const canAdvanceQueue =
+      ws.data.speakingBrief &&
+      ws.data.activeSpeakId === speakId &&
+      (!record || !record.queueAdvanced);
+    if (!canAdvanceQueue) return;
+
+    if (record) {
+      record.queueAdvanced = true;
+    }
     if (ws.data.speakTimeoutTimer) {
       clearTimeout(ws.data.speakTimeoutTimer);
       ws.data.speakTimeoutTimer = null;
     }
     ws.data.speakingBrief = false;
-    if (!timedOut) {
-      const finishedAt = this.now();
-      for (const entry of ws.data.recentSpokenBriefs) {
-        if (entry.speakId === speakId) {
-          entry.spokenAt = finishedAt;
-        }
-      }
-    }
 
     if (ws.data.voiceMode !== "standby" || ws.data.connecting || ws.data.bridge?.isOpen()) {
       return;
@@ -1187,7 +1221,6 @@ export class VoiceCoordinator {
     try {
       const sent = bridge.announceBriefs(fresh);
       if (sent) {
-        this.setActiveProposalFromBriefs(ws, fresh, this.now());
         this.history?.append({
           type: "brief_spoken",
           mode: "live",
@@ -1206,7 +1239,22 @@ export class VoiceCoordinator {
   }
 
   private handleBridgeEvent(ws: VoiceClient, bridge: LiveBridgeLike, gen: number, event: LiveOutboundEvent): void {
-    if (ws.data.liveGen !== gen || ws.data.bridge !== bridge || !this.clients.has(ws)) {
+    const isCurrentBridge = ws.data.liveGen === gen && ws.data.bridge === bridge && this.clients.has(ws);
+    if (!isCurrentBridge) {
+      if (event.type === "tool_call" && event.name === "send_to_agent" && event.status !== "running") {
+        this.handleSendToAgentResult(ws, event);
+        this.history?.append({
+          type: "tool_call",
+          name: event.name,
+          args: event.args,
+          status: event.status,
+          summary: event.summary,
+          result: event.result,
+        });
+        if (this.clients.has(ws)) {
+          this.send(ws, event);
+        }
+      }
       return;
     }
 
@@ -1302,7 +1350,7 @@ export class VoiceCoordinator {
       }
     } else if (event.type === "live_closed") {
       this.flushTranscripts(ws);
-      this.resetSendState(ws);
+      this.settleReceiptsOnSessionEnd(ws);
       this.clearTimers(ws);
       ws.data.bridge = null;
       ws.data.connecting = false;
@@ -1421,7 +1469,6 @@ export class VoiceCoordinator {
       try {
         const sent = target.client.data.bridge!.announceBrief(brief);
         if (sent) {
-          this.setActiveProposalFromBriefs(target.client, [brief], this.now());
           this.history?.append({
             type: "brief_spoken",
             mode: "live",

@@ -1311,7 +1311,9 @@
     let receiptAudioSource = null;
     let receiptUsingSpeechSynthesis = false;
     let receiptQueue = [];
-    let deferredSpeakBrief = null;
+    let activeReceiptItem = null;
+    const failedFallbackReceipts = new Map();
+    let deferredSpeakBriefs = [];
     let deferredModelAudio = [];
     let modelTurnSpeaking = false;
     let modelSpeechIdleTimer = null;
@@ -1896,10 +1898,12 @@
       return ctx.decodeAudioData(rawBuf);
     }
 
-    function stopBriefTts(drainReceipts = true) {
+    function stopBriefTts(drainReceipts = true, clearDeferred = true) {
       briefTtsToken += 1;
       deferredListenSpeakId = null;
-      deferredSpeakBrief = null;
+      if (clearDeferred) {
+        deferredSpeakBriefs = [];
+      }
       if (briefAudioSource) {
         const src = briefAudioSource;
         briefAudioSource = null;
@@ -1927,6 +1931,8 @@
         }
       }
       receiptQueue = [];
+      activeReceiptItem = null;
+      failedFallbackReceipts.clear();
       clearModelSpeechIdleTimer();
       if (receiptAudioSource) {
         const src = receiptAudioSource;
@@ -1957,7 +1963,7 @@
 
     function speakWithSpeechSynthesis(text, isStillCurrent, onFlagChange, onDone) {
       if (typeof speechSynthesis === "undefined" || typeof SpeechSynthesisUtterance === "undefined" || !text) {
-        onDone();
+        onDone(false);
         return;
       }
       try {
@@ -1967,18 +1973,18 @@
         utt.rate = state.playbackRate || 1.0;
         onFlagChange(true);
         let settled = false;
-        const finish = () => {
+        const finish = (ok) => {
           if (settled) return;
           settled = true;
           onFlagChange(false);
-          if (isStillCurrent()) onDone();
+          if (isStillCurrent()) onDone(ok);
         };
-        utt.onend = finish;
-        utt.onerror = finish;
+        utt.onend = () => finish(true);
+        utt.onerror = () => finish(false);
         speechSynthesis.speak(utt);
       } catch {
         onFlagChange(false);
-        onDone();
+        onDone(false);
       }
     }
 
@@ -2028,7 +2034,7 @@
         receiptAudioSource = src;
         src.onended = () => {
           if (receiptAudioSource === src) receiptAudioSource = null;
-          if (isCurrent()) onDone();
+          if (isCurrent()) onDone(true);
         };
         src.start(ctx.currentTime + 0.01);
       } catch {
@@ -2062,15 +2068,40 @@
         next.fallbackTimer = null;
       }
       const token = ++receiptTtsToken;
+      activeReceiptItem = next;
       state.receiptSpeaking = true;
       renderChrome();
 
-      void playReceiptAudio(next.audio, next.text, token, () => {
+      void playReceiptAudio(next.audio, next.text, token, (succeeded) => {
         if (token !== receiptTtsToken) return;
+        const finishedItem = activeReceiptItem;
+        activeReceiptItem = null;
         state.receiptSpeaking = false;
         receiptAudioSource = null;
         receiptUsingSpeechSynthesis = false;
         renderChrome();
+
+        if (!succeeded && finishedItem && finishedItem.receiptId !== null && finishedItem.awaitingServerAudio && (!finishedItem.audio || !finishedItem.audio.data)) {
+          if (finishedItem.lateAudio && finishedItem.lateAudio.data) {
+            receiptQueue.unshift({
+              receiptId: finishedItem.receiptId,
+              text: finishedItem.text,
+              audio: finishedItem.lateAudio,
+              pending: false,
+              awaitingServerAudio: false,
+              lateAudio: null,
+              fallbackTimer: null,
+            });
+          } else {
+            failedFallbackReceipts.set(finishedItem.receiptId, { text: finishedItem.text });
+            while (failedFallbackReceipts.size > 20) {
+              const oldest = failedFallbackReceipts.keys().next().value;
+              if (oldest === undefined) break;
+              failedFallbackReceipts.delete(oldest);
+            }
+          }
+        }
+
         if (deferredModelAudio.length > 0) {
           const buffered = deferredModelAudio;
           deferredModelAudio = [];
@@ -2080,10 +2111,9 @@
           return;
         }
         if (drainReceiptQueue()) return;
-        if (deferredSpeakBrief && state.callPhase === "standby" && !state.briefSpeaking) {
-          const briefMsg = deferredSpeakBrief;
-          deferredSpeakBrief = null;
-          handleSpeakBrief(briefMsg);
+        if (deferredSpeakBriefs.length > 0 && state.callPhase === "standby" && !state.briefSpeaking) {
+          const briefMsg = deferredSpeakBriefs.shift();
+          if (briefMsg) handleSpeakBrief(briefMsg);
         }
       });
       return true;
@@ -2093,11 +2123,14 @@
       if (!text && (!audio || !audio.data)) return;
       const receiptId = typeof options.receiptId === "number" ? options.receiptId : null;
       const pending = Boolean(options.audioPending && (!audio || !audio.data) && receiptId !== null);
+      const fallbackMs = typeof options.audioFallbackMs === "number" && options.audioFallbackMs > 0 ? options.audioFallbackMs : 8000;
       const item = {
         receiptId,
         text: text || "",
         audio: audio || null,
         pending,
+        awaitingServerAudio: pending,
+        lateAudio: null,
         fallbackTimer: null,
       };
       if (pending) {
@@ -2107,7 +2140,7 @@
             item.pending = false;
             drainReceiptQueue();
           }
-        }, 8000);
+        }, fallbackMs);
       }
       receiptQueue.push(item);
       drainReceiptQueue();
@@ -2116,14 +2149,35 @@
     function handleSendReceiptAudio(msg) {
       if (typeof msg.receiptId !== "number") return;
       const item = receiptQueue.find((q) => q.receiptId === msg.receiptId && q.pending);
-      if (!item) return;
-      if (item.fallbackTimer) {
-        clearTimeout(item.fallbackTimer);
-        item.fallbackTimer = null;
+      if (item) {
+        if (item.fallbackTimer) {
+          clearTimeout(item.fallbackTimer);
+          item.fallbackTimer = null;
+        }
+        item.audio = msg.audio || null;
+        item.pending = false;
+        item.awaitingServerAudio = false;
+        drainReceiptQueue();
+        return;
       }
-      item.audio = msg.audio || null;
-      item.pending = false;
-      drainReceiptQueue();
+      if (activeReceiptItem && activeReceiptItem.receiptId === msg.receiptId && activeReceiptItem.awaitingServerAudio && msg.audio && msg.audio.data) {
+        activeReceiptItem.lateAudio = msg.audio;
+        return;
+      }
+      if (msg.audio && msg.audio.data && failedFallbackReceipts.has(msg.receiptId)) {
+        const failed = failedFallbackReceipts.get(msg.receiptId);
+        failedFallbackReceipts.delete(msg.receiptId);
+        receiptQueue.push({
+          receiptId: msg.receiptId,
+          text: failed.text,
+          audio: msg.audio,
+          pending: false,
+          awaitingServerAudio: false,
+          lateAudio: null,
+          fallbackTimer: null,
+        });
+        drainReceiptQueue();
+      }
     }
 
     async function startBriefListenWindow(token, durationMs) {
@@ -2180,14 +2234,17 @@
 
     function handleSpeakBrief(msg) {
       if (state.callPhase !== "standby") return;
-      if (state.receiptSpeaking) {
-        deferredSpeakBrief = msg;
+      if (state.receiptSpeaking || state.briefSpeaking) {
+        const sid = typeof msg.speakId === "number" ? msg.speakId : null;
+        if (sid === null || !deferredSpeakBriefs.some((b) => b.speakId === sid)) {
+          deferredSpeakBriefs.push(msg);
+        }
         hideWelcome();
         renderChrome();
         return;
       }
       stopBriefListen(true);
-      stopBriefTts(false);
+      stopBriefTts(false, false);
       const token = ++briefTtsToken;
       const speakId = typeof msg.speakId === "number" ? msg.speakId : null;
       state.briefSpeaking = true;
@@ -2201,9 +2258,16 @@
         if (token !== briefTtsToken || state.callPhase !== "standby") return;
         state.briefSpeaking = false;
         renderChrome();
-        drainReceiptQueue();
         if (speakId !== null) {
           wsSend({ type: "brief_tts_done", speakId });
+        }
+        if (drainReceiptQueue()) return;
+        if (deferredSpeakBriefs.length > 0 && state.callPhase === "standby") {
+          const nextBrief = deferredSpeakBriefs.shift();
+          if (nextBrief) {
+            handleSpeakBrief(nextBrief);
+            return;
+          }
         }
         if (speakId !== null && state.pendingBriefs > 0) {
           deferredListenSpeakId = speakId;
@@ -2697,6 +2761,7 @@
           enqueueReceiptSpeech(msg.spokenText || "", msg.audio || null, {
             receiptId: typeof msg.receiptId === "number" ? msg.receiptId : null,
             audioPending: Boolean(msg.audioPending),
+            audioFallbackMs: typeof msg.audioFallbackMs === "number" ? msg.audioFallbackMs : undefined,
           });
         } else if (msg.type === "send_receipt_audio") {
           handleSendReceiptAudio(msg);

@@ -729,4 +729,66 @@ describe("LiveBridge session ownership and lifecycle", () => {
 
     bridge.close();
   });
+
+  test("review5 1: in-flight send_to_agent completing after bridge.close() (manual hangup) still emits final tool_call without sendToolResponse", async () => {
+    const { ai, handles } = createMockGenAI();
+    const events: LiveOutboundEvent[] = [];
+
+    let resolvePrompt!: (agent: HerdrAgent | null) => void;
+    const promptPromise = new Promise<HerdrAgent | null>((resolve) => {
+      resolvePrompt = resolve;
+    });
+    const targetAgent: HerdrAgent = {
+      pane_id: "t4n",
+      terminal_id: "t4n",
+      workspace_id: "w1",
+      tab_id: "tab1",
+      agent: "claude-code",
+      display_agent: "claude-code",
+      name: null,
+      title: null,
+      cwd: "/Users/yu/bravestudio/daily-work",
+      agent_status: "idle",
+      completion_seq: 1,
+      focused: false,
+    };
+
+    const runtime: AgentRuntime = {
+      ...makeStubRuntime(),
+      promptAgent: async () => promptPromise,
+    };
+
+    const bridge = new LiveBridge(ai, makeTestConfig(), runtime, (e) => events.push(e));
+    await bridge.connect();
+
+    handles[0]!.callbacks.onmessage?.({
+      toolCall: {
+        functionCalls: [{ id: "call-hangup", name: "send_to_agent", args: { target: "t4n", message: "deploy" } }],
+      },
+    } as unknown as LiveServerMessage);
+    await Bun.sleep(5);
+
+    // User manually hangs up -> bridge.close() runs while promptAgent is still running!
+    bridge.close();
+
+    // Local send finishes after hangup -> MUST still emit final tool_call so receipt is sent & recorded.
+    resolvePrompt(targetAgent);
+    await Bun.sleep(10);
+
+    expect(events).toContainEqual({
+      type: "tool_call",
+      callId: "call-hangup",
+      name: "send_to_agent",
+      args: { target: "t4n", message: "deploy" },
+      status: "done",
+      summary: "sent to daily-work Claude",
+      result: {
+        ok: true,
+        pane_id: "t4n",
+        label: "daily-work Claude",
+        sent: "deploy",
+      },
+    });
+    expect(handles[0]!.sentToolResponses.length).toBe(0);
+  });
 });
