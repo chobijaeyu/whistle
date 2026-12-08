@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { MediaModality } from "@google/genai";
 import { loadConfig } from "./config.ts";
-import { HerdrCoreClient } from "./herdr-core.ts";
+import { HerdrCoreClient, mapHcTerminal } from "./herdr-core.ts";
+import { PaneBriefs } from "./pane-briefs.ts";
 import type { HistoryEventPayload, HistoryWriter } from "./history.ts";
 import type { LiveBridgeOptions, LiveOutboundEvent } from "./live.ts";
 import {
@@ -116,6 +117,31 @@ function createControllableBridgeFactory(
   };
   return { factory, created };
 }
+
+test("PaneBriefs keeps the latest brief and its exact cleaned source together per pane", async () => {
+  let raw = "";
+  const ls = JSON.stringify({ terminals: ["t4n", "t4w"].map((address) => ({ address, agent: "claude-code", cwd: "/tmp", state: "live", turn: 1 })) });
+  const runtime = new HerdrCoreClient("hc", { runHc: async (args: string[]) => args[0] === "ls" ? ls : raw });
+  const prompts: string[] = [];
+  const ai = { models: { generateContent: async ({ contents }: { contents: string }) => {
+    prompts.push(contents);
+    return { text: JSON.stringify({ spoken: `简报 ${prompts.length}` }) };
+  } } } as unknown as GoogleGenAI;
+  const panes = new PaneBriefs(ai, loadConfig({}), runtime);
+  const a = mapHcTerminal({ address: "t4n" });
+  const b = mapHcTerminal({ address: "t4w" });
+  expect(panes.get(a.pane_id)).toBeUndefined();
+  raw = "第一轮";
+  await panes.generate(a, "done");
+  raw = "另一个终端";
+  const other = await panes.generate(b, "blocked");
+  raw = "\u001b[32m第二轮\u001b[0m\n────\n原文";
+  const latest = await panes.generate(a, "done");
+  expect(prompts.at(-1)).toEndWith("第二轮\n原文");
+  expect(panes.get(a.pane_id)).toEqual({ brief: latest, transcript: "第二轮\n原文" });
+  expect(panes.get(b.pane_id)).toEqual({ brief: other, transcript: "另一个终端" });
+  expect(latest).not.toHaveProperty("transcript");
+});
 
 describe("BriefGate", () => {
   test("blocks duplicate requests while in-flight", () => {

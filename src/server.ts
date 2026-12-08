@@ -5,6 +5,7 @@ import { parseSpeechPace, type SpeechPace, type WhistleConfig } from "./config.t
 import { filterAgentTerminals, isAgentTerminal, type AgentRuntime, type HerdrAgent } from "./herdr.ts";
 import { createRuntime } from "./herdr-core.ts";
 import { JsonlHistoryLogger, type HistoryWriter } from "./history.ts";
+import { PaneBriefs } from "./pane-briefs.ts";
 import {
   LiveBridge,
   UsageTracker,
@@ -19,7 +20,6 @@ import {
   isBriefTooOldToSpeak,
   mergeBriefsForSpeech,
   sortBriefsByPriority,
-  summarizeAgentOutput,
   type AgentBrief,
   type BriefMerger,
   type DiagBriefContextItem,
@@ -1474,6 +1474,7 @@ export function createServerApp(config: WhistleConfig, deps?: { herdr?: AgentRun
       })
     : null;
   const herdr = deps?.herdr ?? createRuntime(config);
+  const paneBriefs = ai ? new PaneBriefs(ai, config, herdr) : null;
   const briefGate = new BriefGate(3000);
   const pendingBriefs = new PendingBriefQueue(20);
   const history = config.historyDir
@@ -1485,7 +1486,9 @@ export function createServerApp(config: WhistleConfig, deps?: { herdr?: AgentRun
   const hub = new VoiceCoordinator({
     cooldownSec: config.cooldownSec,
     pendingBriefs,
-    createBridge: ai ? (emit, options) => new LiveBridge(ai, config, herdr, emit, options) : null,
+    createBridge: ai && paneBriefs
+      ? (emit, options) => new LiveBridge(ai, config, herdr, emit, { ...options, paneBriefs })
+      : null,
     synthesizeSpeech: ai ? (text) => synthesizeBriefSpeech(ai, config, text) : null,
     mergeBriefs: ai ? (briefs) => mergeBriefsForSpeech(ai, config, briefs) : null,
     diagnoseUnsent: ai && config.diagUnsent ? (input) => diagnoseUnsentTurn(ai, config, input) : null,
@@ -1522,7 +1525,7 @@ export function createServerApp(config: WhistleConfig, deps?: { herdr?: AgentRun
   };
 
   async function briefAndAnnounce(agent: HerdrAgent, reason: "done" | "blocked"): Promise<AgentBrief | null> {
-    if (!ai) {
+    if (!paneBriefs) {
       throw new Error("GEMINI_API_KEY is not configured");
     }
     if (!briefGate.tryAcquire(agent.pane_id)) {
@@ -1530,8 +1533,7 @@ export function createServerApp(config: WhistleConfig, deps?: { herdr?: AgentRun
     }
     broadcastBriefState();
     try {
-      const raw = await herdr.readAgent(agent.pane_id, 180);
-      const brief = await summarizeAgentOutput(ai, config, agent, reason, raw);
+      const brief = await paneBriefs.generate(agent, reason);
       hub.deliverBrief(brief);
       return brief;
     } finally {

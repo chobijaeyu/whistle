@@ -1,7 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import type { GoogleGenAI } from "@google/genai";
 import type { WhistleConfig } from "./config.ts";
 import type { HerdrAgent } from "./herdr.ts";
+import { HerdrCoreClient } from "./herdr-core.ts";
 import {
   MAX_SPOKEN_BRIEF_AGE_MS,
   buildMergeBriefsPrompt,
@@ -9,6 +10,7 @@ import {
   buildUnsentDiagPrompt,
   cleanTranscript,
   diagnoseUnsentTurn,
+  readAgentTranscript,
   formatFallbackSpoken,
   formatMergedBriefsFallback,
   isBriefTooOldToSpeak,
@@ -49,11 +51,23 @@ describe("cleanTranscript", () => {
     expect(cleaned).toContain("Should I push to origin?");
   });
 
-  test("truncates from the head so the latest turn is preserved", () => {
-    const raw = `${"a".repeat(200)}\nLATEST_LINE`;
-    const cleaned = cleanTranscript(raw, 40);
-    expect(cleaned.endsWith("LATEST_LINE")).toBe(true);
-    expect(cleaned.length).toBeLessThanOrEqual(40);
+  test("keeps up to 12000 characters and omits the middle of longer output", () => {
+    const exact = "文".repeat(12000);
+    expect(cleanTranscript(exact)).toBe(exact);
+    const raw = "开头结论" + "甲".repeat(6100) + "中间内容" + "乙".repeat(6100) + "最后一步";
+    const cleaned = cleanTranscript(raw);
+    expect(cleaned.startsWith("开头结论")).toBe(true);
+    expect(cleaned.endsWith("最后一步")).toBe(true);
+    expect(cleaned).not.toContain("中间内容");
+    expect(cleaned.length).toBeLessThanOrEqual(12000);
+  });
+
+  test("reads and cleans the last 400 lines for the briefing model", async () => {
+    const ls = JSON.stringify({ terminals: [{ address: "t4n", agent: "claude-code", cwd: "/tmp", state: "live", turn: 1 }] });
+    const runHc = mock(async (args: string[]) => args[0] === "ls" ? ls : "\u001b[32m开头\u001b[0m\n────\n结尾");
+    const runtime = new HerdrCoreClient("hc", { runHc });
+    expect(await readAgentTranscript(runtime, "t4n")).toBe("开头\n结尾");
+    expect(runHc.mock.calls.map(([args]) => args)).toEqual([["ls", "--json"], ["read", "t4n", "--lines", "400"]]);
   });
 });
 

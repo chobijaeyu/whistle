@@ -18,6 +18,7 @@ import {
   type HerdrAgent,
 } from "./herdr.ts";
 import { cleanTranscript, type AgentBrief } from "./summarizer.ts";
+import { PaneBriefs } from "./pane-briefs.ts";
 
 /** Official Gemini Live API session resumption handle lifetime (2 hours). */
 export const RESUMPTION_TTL_MS = 2 * 60 * 60 * 1000;
@@ -169,9 +170,22 @@ const TOOLS: FunctionDeclaration[] = [
     parameters: { type: Type.OBJECT, properties: {} },
   },
   {
+    name: "ask_about_agent",
+    description: "Answer a follow-up question using this agent's terminal output and latest brief. Returns answer, sufficient, and a suggested_question when more investigation is needed.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target: { type: Type.STRING, description: "pane_id or agent label." },
+        question: { type: Type.STRING, description: "The user's specific question about this agent." },
+      },
+      required: ["target", "question"],
+    },
+  },
+  {
     name: "read_agent_detail",
     description:
-      "Read recent terminal output from a specific herdr agent pane. Use ONLY when the user asks for details beyond the brief (such as a specific error line or file change).",
+      "Read a recent terminal excerpt verbatim. Use only for an explicit request for raw output without explanation or synthesis.",
     behavior: Behavior.NON_BLOCKING,
     parameters: {
       type: Type.OBJECT,
@@ -242,7 +256,10 @@ export function buildSystemInstruction(config: WhistleConfig, agents: HerdrAgent
     `3. Whenever the user asks you to send an instruction, execute an action, or agrees with or replies to an agent's proposal (e.g. "去修改", "好", "好的", "执行吧"), you MUST actually call send_to_agent first to forward the user's instruction to that agent (clarify first if the target pane is ambiguous). NEVER push the action back to the user (e.g. "那请把提示词发送给...", "你自己发给...") when they just agreed to let an agent proceed, NEVER substitute promise phrases (e.g. "我这就让它", "我这就把指令转给它", "马上让它", "I'll send") without actually calling send_to_agent, and NEVER claim that an instruction was sent, forwarded, or executed (e.g. "已发送", "发了", "让它去做了", "sent") until send_to_agent returns ok: true. If send_to_agent returns ok: false or fails, honestly tell the user it was NOT sent and state the exact failure reason.`,
     `4. When send_to_agent returns reason: "ambiguous" with candidates, NEVER pick one yourself. Read the candidate agents aloud to the user by their labels (mentioning status or pane_id to distinguish candidates with the same label), ask which one they want, and only call send_to_agent again after the user answers.`,
     `5. Never auto-approve risky/destructive shell actions (e.g. force push, rm -rf, production deploy) without explicit spoken confirmation.`,
-    `6. If the user asks "what happened" or about a specific error, call read_agent_detail to inspect the pane and summarize the exact point.`,
+    `6. 简报已明确回答的问题可以直接答。用户问到简报以外的内容（如“提示词是什么”“怎么写的”“为什么”“具体哪些”），必须先说“我查一下”，然后调用 ask_about_agent，把用户的问题和对应的终端交给它。等结果回来再答，不准凭印象回答。`,
+    `   sufficient:true 时，用返回的 answer 回答，保留引用的原话。sufficient:false 时，说明 answer 里哪些内容还无法确认，再问“要我让 <称呼> 查一下吗？”，把 <称呼> 换成该 agent 的称呼。`,
+    `   只有用户明确同意后，才调用 send_to_agent，把 suggested_question 原样转给同一个终端。遇到 ambiguous 时读出候选项，让用户选定后再查；工具失败时说明原因。`,
+    `   只有用户明确要求看或听终端原文、不需要整理时，才用 read_agent_detail。`,
     `7. If the user says they are done for now (e.g. "好了", "先这样", "退下", "挂了吧", "that's all", "go to sleep"), give a very brief sign-off (2 to 5 words) and call sleep_companion to enter standby.`,
     ``,
     `Current herdr agents:`,
@@ -251,6 +268,7 @@ export function buildSystemInstruction(config: WhistleConfig, agents: HerdrAgent
 }
 
 export interface LiveBridgeOptions {
+  paneBriefs?: PaneBriefs;
   pace?: SpeechPace;
   resumption?: ResumptionState | null;
   usageTracker?: UsageTracker;
@@ -262,6 +280,7 @@ export class LiveBridge {
   private readonly ai: GoogleGenAI;
   private readonly config: WhistleConfig;
   private readonly herdr: AgentRuntime;
+  private readonly paneBriefs: PaneBriefs;
   private readonly emit: (event: LiveOutboundEvent) => void;
   private readonly usageTracker: UsageTracker;
   private readonly onResumptionUpdate?: (state: ResumptionState | null) => void;
@@ -284,6 +303,7 @@ export class LiveBridge {
     this.ai = ai;
     this.config = config;
     this.herdr = herdr;
+    this.paneBriefs = options.paneBriefs ?? new PaneBriefs(ai, config, herdr);
     this.emit = emit;
     this.pace = options.pace ?? config.speechPace;
     this.resumption = options.resumption ?? null;
@@ -654,11 +674,16 @@ export class LiveBridge {
           })),
         };
         summary = `${agents.length} agent(s)`;
+      } else if (name === "ask_about_agent") {
+        const target = typeof args.target === "string" ? args.target.trim() : "";
+        const question = typeof args.question === "string" ? args.question.trim() : "";
+        result = await this.paneBriefs.ask(target, question);
+        summary = `asked about ${target}`;
       } else if (name === "read_agent_detail") {
         const target = String(args["target"] ?? "");
         const lines = Math.min(300, Math.max(20, Number(args["lines"] ?? 120)));
         const raw = await this.herdr.readAgent(target, lines);
-        result = { target, excerpt: cleanTranscript(raw, 3500) };
+        result = { target, excerpt: cleanTranscript(raw, Infinity).slice(-3500) };
         summary = `read ${target}`;
       } else if (name === "send_to_agent") {
         const target = String(args["target"] ?? "").trim();
@@ -703,7 +728,7 @@ export class LiveBridge {
       this.emit({ type: "tool_call", callId: id, name, args, status: "done", summary, result });
     } catch (err) {
       if (name !== "send_to_agent" && (this.closed || epoch !== this.sessionEpoch)) return;
-      if ((name === "send_to_agent" || name === "read_agent_detail") && err instanceof AgentTargetError) {
+      if ((name === "send_to_agent" || name === "read_agent_detail" || name === "ask_about_agent") && err instanceof AgentTargetError) {
         result =
           err.reason === "ambiguous"
             ? { ok: false, reason: "ambiguous", candidates: err.candidates }
