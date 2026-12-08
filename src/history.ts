@@ -35,6 +35,56 @@ export type HistoryEventPayload =
       result?: Record<string, unknown>;
     }
   | {
+      type: "send_receipt";
+      receiptId: number;
+      items: Array<{
+        callId: string;
+        target: string;
+        paneId?: string;
+        label: string;
+        message?: string;
+        ok: boolean;
+        reason?: string;
+      }>;
+      spokenText: string;
+      ttsEngine?: "gemini" | "browser_fallback";
+    }
+  | {
+      type: "send_receipt_audio";
+      receiptId: number;
+      ttsEngine: "gemini" | "browser_fallback";
+    }
+  | {
+      type: "diag_unsent";
+      model: string;
+      inputSummary: {
+        turns: Array<{ user: string; assistant: string }>;
+        sendCalls: Array<{
+          callId: string;
+          target: string;
+          paneId?: string;
+          label?: string;
+          message?: string;
+          status: "running" | "done" | "error";
+          ok?: boolean;
+          reason?: string;
+        }>;
+        briefContext: Array<{
+          paneId: string;
+          label: string;
+          status: AgentBrief["status"];
+          headline: string;
+          decision: string | null;
+        }>;
+      };
+      result: {
+        unsent: boolean;
+        target?: string;
+        what?: string;
+        reason: string;
+      };
+    }
+  | {
       type: "warning";
       kind: string;
       message: string;

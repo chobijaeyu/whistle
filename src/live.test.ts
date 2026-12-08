@@ -365,6 +365,7 @@ describe("LiveBridge session ownership and lifecycle", () => {
     const doneEvent = events.find((e) => e.type === "tool_call" && e.status === "done");
     expect(doneEvent).toEqual({
       type: "tool_call",
+      callId: "call-1",
       name: "send_to_agent",
       args: { target: "t1", message: "run bun test" },
       status: "done",
@@ -380,6 +381,7 @@ describe("LiveBridge session ownership and lifecycle", () => {
     const errEvent = events.find((e) => e.type === "tool_call" && e.status === "error");
     expect(errEvent).toEqual({
       type: "tool_call",
+      callId: "call-2",
       name: "send_to_agent",
       args: { target: "t1", message: "" },
       status: "error",
@@ -651,5 +653,142 @@ describe("LiveBridge session ownership and lifecycle", () => {
     });
     expect(readCalls).toEqual([["read", "t4v", "--lines", "80"]]);
     bridge.close();
+  });
+
+  test("review4 高2: in-flight send_to_agent completing across GoAway reconnect still emits final tool_call without sending toolResponse to stale session", async () => {
+    const { ai, handles } = createMockGenAI();
+    const events: LiveOutboundEvent[] = [];
+
+    let resolvePrompt!: (agent: HerdrAgent | null) => void;
+    const promptPromise = new Promise<HerdrAgent | null>((resolve) => {
+      resolvePrompt = resolve;
+    });
+    const targetAgent: HerdrAgent = {
+      pane_id: "t4n",
+      terminal_id: "t4n",
+      workspace_id: "w1",
+      tab_id: "tab1",
+      agent: "claude-code",
+      display_agent: "claude-code",
+      name: null,
+      title: null,
+      cwd: "/Users/yu/bravestudio/daily-work",
+      agent_status: "idle",
+      completion_seq: 1,
+      focused: false,
+    };
+
+    const runtime: AgentRuntime = {
+      ...makeStubRuntime(),
+      promptAgent: async () => promptPromise,
+    };
+
+    const bridge = new LiveBridge(ai, makeTestConfig(), runtime, (e) => events.push(e));
+    await bridge.connect();
+    expect(handles.length).toBe(1);
+
+    // Start send_to_agent on session epoch 1 (stays in-flight).
+    handles[0]!.callbacks.onmessage?.({
+      toolCall: {
+        functionCalls: [{ id: "call-reconn", name: "send_to_agent", args: { target: "t4n", message: "fix bug" } }],
+      },
+    } as unknown as LiveServerMessage);
+    await Bun.sleep(5);
+    expect(events.some((e) => e.type === "tool_call" && e.callId === "call-reconn" && e.status === "running")).toBe(true);
+
+    // Trigger GoAway seamless reconnect -> new session epoch 2 opens.
+    handles[0]!.callbacks.onmessage?.({
+      sessionResumptionUpdate: { newHandle: "h-reconn" },
+      goAway: { timeLeft: "5s" },
+    } as unknown as LiveServerMessage);
+    await Bun.sleep(25);
+    expect(handles.length).toBe(2);
+
+    // Now the in-flight local promptAgent finishes successfully after reconnect.
+    resolvePrompt(targetAgent);
+    await Bun.sleep(10);
+
+    // Final tool_call MUST still be emitted so server records & pushes send_receipt,
+    // while NEITHER the old nor the new Live session receives a stale sendToolResponse.
+    expect(events).toContainEqual({
+      type: "tool_call",
+      callId: "call-reconn",
+      name: "send_to_agent",
+      args: { target: "t4n", message: "fix bug" },
+      status: "done",
+      summary: "sent to daily-work Claude",
+      result: {
+        ok: true,
+        pane_id: "t4n",
+        label: "daily-work Claude",
+        sent: "fix bug",
+      },
+    });
+    expect(handles[0]!.sentToolResponses.length).toBe(0);
+    expect(handles[1]!.sentToolResponses.length).toBe(0);
+
+    bridge.close();
+  });
+
+  test("review5 1: in-flight send_to_agent completing after bridge.close() (manual hangup) still emits final tool_call without sendToolResponse", async () => {
+    const { ai, handles } = createMockGenAI();
+    const events: LiveOutboundEvent[] = [];
+
+    let resolvePrompt!: (agent: HerdrAgent | null) => void;
+    const promptPromise = new Promise<HerdrAgent | null>((resolve) => {
+      resolvePrompt = resolve;
+    });
+    const targetAgent: HerdrAgent = {
+      pane_id: "t4n",
+      terminal_id: "t4n",
+      workspace_id: "w1",
+      tab_id: "tab1",
+      agent: "claude-code",
+      display_agent: "claude-code",
+      name: null,
+      title: null,
+      cwd: "/Users/yu/bravestudio/daily-work",
+      agent_status: "idle",
+      completion_seq: 1,
+      focused: false,
+    };
+
+    const runtime: AgentRuntime = {
+      ...makeStubRuntime(),
+      promptAgent: async () => promptPromise,
+    };
+
+    const bridge = new LiveBridge(ai, makeTestConfig(), runtime, (e) => events.push(e));
+    await bridge.connect();
+
+    handles[0]!.callbacks.onmessage?.({
+      toolCall: {
+        functionCalls: [{ id: "call-hangup", name: "send_to_agent", args: { target: "t4n", message: "deploy" } }],
+      },
+    } as unknown as LiveServerMessage);
+    await Bun.sleep(5);
+
+    // User manually hangs up -> bridge.close() runs while promptAgent is still running!
+    bridge.close();
+
+    // Local send finishes after hangup -> MUST still emit final tool_call so receipt is sent & recorded.
+    resolvePrompt(targetAgent);
+    await Bun.sleep(10);
+
+    expect(events).toContainEqual({
+      type: "tool_call",
+      callId: "call-hangup",
+      name: "send_to_agent",
+      args: { target: "t4n", message: "deploy" },
+      status: "done",
+      summary: "sent to daily-work Claude",
+      result: {
+        ok: true,
+        pane_id: "t4n",
+        label: "daily-work Claude",
+        sent: "deploy",
+      },
+    });
+    expect(handles[0]!.sentToolResponses.length).toBe(0);
   });
 });

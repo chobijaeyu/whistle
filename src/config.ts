@@ -17,6 +17,7 @@ export interface WhistleConfig {
   speechPace: SpeechPace;
   summaryModel: string;
   summaryThinking: ThinkingLevel;
+  diagUnsent: boolean;
   ttsModel: string;
   ttsVoice: string | null;
   language: string;
@@ -60,6 +61,14 @@ function parseIntClamped(raw: string | undefined, fallback: number, min: number,
   return Math.min(max, Math.max(min, Math.floor(n)));
 }
 
+function parseBool(raw: string | undefined, fallback: boolean): boolean {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const v = raw.trim().toLowerCase();
+  if (v === "0" || v === "false" || v === "off" || v === "no") return false;
+  if (v === "1" || v === "true" || v === "on" || v === "yes") return true;
+  return fallback;
+}
+
 export function parseSpeechPace(raw: string | undefined, fallback: SpeechPace = "brisk"): SpeechPace {
   const v = raw?.trim().toLowerCase();
   if (v === "normal" || v === "brisk" || v === "fast") return v;
@@ -99,6 +108,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     speechPace: parseSpeechPace(env["WHISTLE_SPEECH_PACE"], "brisk"),
     summaryModel: text(env["WHISTLE_SUMMARY_MODEL"]) ?? "gemini-4-hydrogen",
     summaryThinking: parseThinking(env["WHISTLE_SUMMARY_THINKING"], ThinkingLevel.LOW),
+    diagUnsent: parseBool(env["WHISTLE_DIAG_UNSENT"], true),
     ttsModel: text(env["WHISTLE_TTS_MODEL"]) ?? "gemini-3.8-flash-lite-tts",
     ttsVoice: text(env["WHISTLE_TTS_VOICE"]) ?? text(env["WHISTLE_LIVE_VOICE"]),
     language: text(env["WHISTLE_LANGUAGE"]) ?? "zh-CN",

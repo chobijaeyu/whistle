@@ -149,6 +149,7 @@ export type LiveOutboundEvent =
   | { type: "transcript"; role: "user" | "assistant"; text: string }
   | {
       type: "tool_call";
+      callId?: string;
       name: string;
       args: Record<string, unknown>;
       status: "running" | "done" | "error";
@@ -636,7 +637,7 @@ export class LiveBridge {
     args: Record<string, unknown>,
   ): Promise<void> {
     if (epoch !== this.sessionEpoch || this.closed) return;
-    this.emit({ type: "tool_call", name, args, status: "running" });
+    this.emit({ type: "tool_call", callId: id, name, args, status: "running" });
     let result: Record<string, unknown>;
     let summary = "";
 
@@ -665,9 +666,8 @@ export class LiveBridge {
         if (!target || !message) {
           const reason = "target and message are required";
           result = { ok: false, target, reason, error: reason };
-          if (epoch !== this.sessionEpoch || this.closed) return;
-          this.emit({ type: "tool_call", name, args, status: "error", summary: reason, result });
-          if (this.session) {
+          this.emit({ type: "tool_call", callId: id, name, args, status: "error", summary: reason, result });
+          if (epoch === this.sessionEpoch && this.session && !this.closed) {
             this.session.sendToolResponse({
               functionResponses: [{ id, name, response: result }],
             });
@@ -687,7 +687,7 @@ export class LiveBridge {
         result = { ok: true, mode: "standby" };
         summary = reason ? `standby (${reason})` : "entering standby";
         if (epoch !== this.sessionEpoch || this.closed) return;
-        this.emit({ type: "tool_call", name, args, status: "done", summary, result });
+        this.emit({ type: "tool_call", callId: id, name, args, status: "done", summary, result });
         if (this.session) {
           this.session.sendToolResponse({
             functionResponses: [{ id, name, response: result }],
@@ -699,23 +699,23 @@ export class LiveBridge {
         throw new Error(`Unknown tool: ${name}`);
       }
 
-      if (epoch !== this.sessionEpoch || this.closed) return;
-      this.emit({ type: "tool_call", name, args, status: "done", summary, result });
+      if (name !== "send_to_agent" && (this.closed || epoch !== this.sessionEpoch)) return;
+      this.emit({ type: "tool_call", callId: id, name, args, status: "done", summary, result });
     } catch (err) {
-      if (epoch !== this.sessionEpoch || this.closed) return;
+      if (name !== "send_to_agent" && (this.closed || epoch !== this.sessionEpoch)) return;
       if ((name === "send_to_agent" || name === "read_agent_detail") && err instanceof AgentTargetError) {
         result =
           err.reason === "ambiguous"
             ? { ok: false, reason: "ambiguous", candidates: err.candidates }
             : { ok: false, reason: "not_found" };
-        this.emit({ type: "tool_call", name, args, status: "error", summary: err.message, result });
+        this.emit({ type: "tool_call", callId: id, name, args, status: "error", summary: err.message, result });
       } else {
         const msg = err instanceof Error ? err.message : String(err);
         result =
           name === "send_to_agent"
             ? { ok: false, target: String(args["target"] ?? "").trim(), reason: msg, error: msg }
             : { ok: false, reason: msg, error: msg };
-        this.emit({ type: "tool_call", name, args, status: "error", summary: msg, result });
+        this.emit({ type: "tool_call", callId: id, name, args, status: "error", summary: msg, result });
       }
     }
 

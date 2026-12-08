@@ -131,7 +131,7 @@ function createBrowserHarness() {
   let tracksStopped = 0;
   let lastWorkletNode: { port: { onmessage: ((ev: { data: { pcm: ArrayBuffer; rms: number } }) => void) | null } } | null =
     null;
-  let lastBufferSource: {
+  type MockBufferSource = {
     buffer: unknown;
     playbackRate: { value: number };
     connect: () => void;
@@ -139,7 +139,9 @@ function createBrowserHarness() {
     stop: () => void;
     stopped: boolean;
     onended: (() => void) | null;
-  } | null = null;
+  };
+  let lastBufferSource: MockBufferSource | null = null;
+  const bufferSources: MockBufferSource[] = [];
   const spokenUtterances: Array<{
     text: string;
     lang: string;
@@ -191,6 +193,7 @@ function createBrowserHarness() {
         onended: null as (() => void) | null,
       };
       lastBufferSource = src;
+      bufferSources.push(src);
       return src;
     };
   }
@@ -316,7 +319,9 @@ function createBrowserHarness() {
         callPhase: string;
         voiceMode: string;
         noiseGate: boolean;
+        aiSpeaking: boolean;
         briefSpeaking: boolean;
+        receiptSpeaking: boolean;
         briefListening: boolean;
       };
     },
@@ -337,6 +342,7 @@ function createBrowserHarness() {
     get bufferSource() {
       return lastBufferSource;
     },
+    bufferSources,
     spokenUtterances,
     get speechSynthesisCancelCount() {
       return speechSynthesisCancelCount;
@@ -858,5 +864,456 @@ describe("public/index.html call startup cancellation and mic lifecycle", () => 
     }
     hGate.receive({ type: "live_ready", model: "gemini-4-live", resumed: false });
     expect(hGate.sentMessages.filter((m) => m.type === "audio").length).toBe(0);
+  });
+
+  test("send_receipt plays during active Live call without overlapping model speech, and defers mid-receipt model audio", async () => {
+    const h = createBrowserHarness();
+
+    // Connect Live call.
+    h.receive({ type: "remote_command", action: "start" });
+    await Bun.sleep(5);
+    h.resolveMic();
+    await Bun.sleep(10);
+    h.receive({ type: "live_ready", model: "gemini-4-live", resumed: false });
+    expect(h.state.callPhase).toBe("live");
+
+    // 1. Model is speaking (audio chunk active).
+    h.receive({ type: "audio", data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" });
+    expect(h.state.aiSpeaking).toBe(true);
+    expect(h.bufferSources.length).toBe(1);
+    const modelSrc1 = h.bufferSources[0]!;
+
+    // Two-target receipt (one ok, one failed) arrives while model is speaking.
+    h.receive({
+      type: "send_receipt",
+      receiptId: 1,
+      items: [
+        { callId: "c-1", target: "t1", paneId: "t1", label: "api Claude", ok: true },
+        { callId: "c-2", target: "web Claude", label: "web Claude", ok: false, reason: "not_found" },
+      ],
+      spokenText: "已发到 api Claude；发到 web Claude 失败，找不到目标",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+
+    // UI banner appears immediately with callIds, while receipt audio WAITS for model to finish!
+    const receiptBanner = h.getEl("stream").children.find((c) => c.className.startsWith("receipt-banner"));
+    expect(receiptBanner).toBeDefined();
+    expect(receiptBanner?.className).toBe("receipt-banner mixed");
+    expect(receiptBanner?.dataset.callIds).toBe("c-1,c-2");
+    expect(receiptBanner?.textContent).toContain("已发到 api Claude；发到 web Claude 失败，找不到目标");
+    expect(h.state.receiptSpeaking).toBe(false);
+    expect(h.bufferSources.length).toBe(1);
+
+    // Even if model chunk 1 ends BEFORE turn_complete, receipt still waits for turn_complete.
+    modelSrc1.onended?.();
+    await Bun.sleep(5);
+    expect(h.state.aiSpeaking).toBe(false);
+    expect(h.state.receiptSpeaking).toBe(false);
+    expect(h.bufferSources.length).toBe(1);
+
+    // Once turn_complete arrives, receipt immediately plays during the active Live call!
+    h.receive({ type: "turn_complete" });
+    await Bun.sleep(5);
+    expect(h.state.receiptSpeaking).toBe(true);
+    expect(h.bufferSources.length).toBe(2);
+    const receiptSrc1 = h.bufferSources[1]!;
+
+    // 2. If model starts sending audio while receipt is still playing, model audio is deferred (no overlap!).
+    h.receive({ type: "audio", data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" });
+    expect(h.state.aiSpeaking).toBe(false);
+    expect(h.bufferSources.length).toBe(2);
+
+    // When receipt finishes, deferred model audio starts playing cleanly.
+    receiptSrc1.onended?.();
+    await Bun.sleep(5);
+    expect(h.state.receiptSpeaking).toBe(false);
+    expect(h.state.aiSpeaking).toBe(true);
+    expect(h.bufferSources.length).toBe(3);
+
+    h.bufferSources[2]!.onended?.();
+    h.receive({ type: "turn_complete" });
+    expect(h.state.aiSpeaking).toBe(false);
+  });
+
+  test("review4 中1 & 中2: deferred receipt audio plays by receiptId, and standby brief vs receipt playback are mutually exclusive in both directions", async () => {
+    // (a) 中1: send_receipt with audioPending=true renders immediately, then send_receipt_audio starts playback by receiptId.
+    const h0 = createBrowserHarness();
+    h0.receive({ type: "remote_command", action: "start" });
+    await Bun.sleep(5);
+    h0.resolveMic();
+    await Bun.sleep(10);
+    h0.receive({ type: "live_ready", model: "gemini-4-live", resumed: false });
+
+    h0.receive({
+      type: "send_receipt",
+      receiptId: 9,
+      items: [{ callId: "c-9", target: "t4n", paneId: "t4n", label: "daily-work Claude", ok: true }],
+      spokenText: "已发到 daily-work Claude",
+      audio: null,
+      audioPending: true,
+    });
+    await Bun.sleep(5);
+
+    const banner0 = h0.getEl("stream").children.find((c) => c.className.startsWith("receipt-banner"));
+    expect(banner0?.textContent).toContain("已发到 daily-work Claude");
+    expect(h0.state.receiptSpeaking).toBe(false);
+    expect(h0.bufferSources.length).toBe(0);
+    expect(h0.spokenUtterances.length).toBe(0);
+
+    h0.receive({
+      type: "send_receipt_audio",
+      receiptId: 9,
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+    expect(h0.state.receiptSpeaking).toBe(true);
+    expect(h0.bufferSources.length).toBe(1);
+    h0.bufferSources[0]!.onended?.();
+    expect(h0.state.receiptSpeaking).toBe(false);
+
+    // (b) 中2 Direction A: receipt playing in standby -> speak_brief arrives -> brief WAITS until receipt ends!
+    const h1 = createBrowserHarness();
+    h1.state.callPhase = "standby";
+    h1.state.voiceMode = "standby";
+
+    h1.receive({
+      type: "send_receipt",
+      receiptId: 1,
+      items: [{ callId: "c-1", target: "t1", paneId: "t1", label: "api Claude", ok: true }],
+      spokenText: "已发到 api Claude",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+    expect(h1.state.receiptSpeaking).toBe(true);
+    expect(h1.bufferSources.length).toBe(1);
+
+    h1.receive({
+      type: "speak_brief",
+      speakId: 1,
+      brief: { paneId: "t2", label: "web Claude", status: "done", spoken: "测试通过" },
+      spokenText: "测试通过",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 5000,
+    });
+    await Bun.sleep(5);
+    expect(h1.state.briefSpeaking).toBe(false);
+    expect(h1.bufferSources.length).toBe(1);
+
+    // Once receipt finishes, deferred standby brief begins playing!
+    h1.bufferSources[0]!.onended?.();
+    await Bun.sleep(5);
+    expect(h1.state.receiptSpeaking).toBe(false);
+    expect(h1.state.briefSpeaking).toBe(true);
+    expect(h1.bufferSources.length).toBe(2);
+
+    // (c) 中2 Direction B: standby brief playing -> receipt arrives (queued) -> manual connect stops brief -> queued receipt starts!
+    const h2 = createBrowserHarness();
+    h2.state.callPhase = "standby";
+    h2.state.voiceMode = "standby";
+
+    h2.receive({
+      type: "speak_brief",
+      speakId: 2,
+      brief: { paneId: "t2", label: "web Claude", status: "done", spoken: "正在播简报" },
+      spokenText: "正在播简报",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 5000,
+    });
+    await Bun.sleep(5);
+    expect(h2.state.briefSpeaking).toBe(true);
+    expect(h2.bufferSources.length).toBe(1);
+
+    h2.receive({
+      type: "send_receipt",
+      receiptId: 2,
+      items: [{ callId: "c-2", target: "t1", paneId: "t1", label: "api Claude", ok: true }],
+      spokenText: "已发到 api Claude",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+    expect(h2.state.receiptSpeaking).toBe(false);
+    expect(h2.bufferSources.length).toBe(1);
+
+    // Manual connect stops brief and stays quiet -> queued receipt MUST start playing!
+    h2.receive({ type: "remote_command", action: "start" });
+    await Bun.sleep(5);
+    expect(h2.state.briefSpeaking).toBe(false);
+    expect(h2.state.receiptSpeaking).toBe(true);
+    expect(h2.bufferSources.length).toBe(2);
+  });
+
+  test("review5 2 & 3: multiple deferred standby briefs queue by speakId without overwriting, and late receipt audio plays once after speechSynthesis error", async () => {
+    // (a) Item 2: while receipt is playing, speakId=1 and speakId=2 arrive -> both play in order and send brief_tts_done!
+    const h = createBrowserHarness();
+    h.state.callPhase = "standby";
+    h.state.voiceMode = "standby";
+
+    h.receive({
+      type: "send_receipt",
+      receiptId: 1,
+      items: [{ callId: "c-1", target: "t1", paneId: "t1", label: "api Claude", ok: true }],
+      spokenText: "已发到 api Claude",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+    expect(h.state.receiptSpeaking).toBe(true);
+    expect(h.bufferSources.length).toBe(1);
+
+    h.receive({
+      type: "speak_brief",
+      speakId: 1,
+      brief: { paneId: "t1", label: "api Claude", status: "done", spoken: "第一条简报" },
+      spokenText: "第一条简报",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 5000,
+    });
+    h.receive({
+      type: "speak_brief",
+      speakId: 2,
+      brief: { paneId: "t2", label: "web Claude", status: "done", spoken: "第二条简报" },
+      spokenText: "第二条简报",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 5000,
+    });
+    await Bun.sleep(5);
+    expect(h.state.briefSpeaking).toBe(false);
+    expect(h.bufferSources.length).toBe(1);
+
+    // Receipt ends -> brief 1 starts.
+    h.bufferSources[0]!.onended?.();
+    await Bun.sleep(5);
+    expect(h.state.briefSpeaking).toBe(true);
+    expect(h.bufferSources.length).toBe(2);
+
+    // Brief 1 ends -> sends brief_tts_done(1) and immediately starts brief 2!
+    h.bufferSources[1]!.onended?.();
+    await Bun.sleep(5);
+    expect(h.sentMessages).toContainEqual({ type: "brief_tts_done", speakId: 1 });
+    expect(h.state.briefSpeaking).toBe(true);
+    expect(h.bufferSources.length).toBe(3);
+
+    // Brief 2 ends -> sends brief_tts_done(2)!
+    h.bufferSources[2]!.onended?.();
+    await Bun.sleep(5);
+    expect(h.sentMessages).toContainEqual({ type: "brief_tts_done", speakId: 2 });
+
+    // (b) Item 3: fallback speechSynthesis errors -> late valid send_receipt_audio plays ONCE!
+    const h2 = createBrowserHarness();
+    h2.receive({ type: "remote_command", action: "start" });
+    await Bun.sleep(5);
+    h2.resolveMic();
+    await Bun.sleep(10);
+    h2.receive({ type: "live_ready", model: "gemini-4-live", resumed: false });
+
+    h2.receive({
+      type: "send_receipt",
+      receiptId: 5,
+      items: [{ callId: "c-5", target: "t1", paneId: "t1", label: "api Claude", ok: true }],
+      spokenText: "已发到 api Claude",
+      audio: null,
+      audioPending: true,
+      audioFallbackMs: 20,
+    });
+    await Bun.sleep(35);
+    // Fallback timer triggered browser speechSynthesis.
+    expect(h2.spokenUtterances.length).toBe(1);
+    expect(h2.bufferSources.length).toBe(0);
+
+    // Browser speechSynthesis fails (onerror).
+    h2.spokenUtterances[0]!.onerror?.();
+    await Bun.sleep(5);
+    expect(h2.state.receiptSpeaking).toBe(false);
+
+    // Late valid audio arrives for receiptId 5 -> MUST play once!
+    h2.receive({
+      type: "send_receipt_audio",
+      receiptId: 5,
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+    expect(h2.bufferSources.length).toBe(1);
+    expect(h2.state.receiptSpeaking).toBe(true);
+    h2.bufferSources[0]!.onended?.();
+    expect(h2.state.receiptSpeaking).toBe(false);
+
+    // Duplicate send_receipt_audio for receiptId 5 -> must NOT replay!
+    h2.receive({
+      type: "send_receipt_audio",
+      receiptId: 5,
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+    expect(h2.bufferSources.length).toBe(1);
+
+    // Contrast: when speechSynthesis fallback SUCCEEDS (onend), late audio must NOT replay.
+    h2.receive({
+      type: "send_receipt",
+      receiptId: 6,
+      items: [{ callId: "c-6", target: "t1", paneId: "t1", label: "api Claude", ok: true }],
+      spokenText: "已发到 api Claude",
+      audio: null,
+      audioPending: true,
+      audioFallbackMs: 20,
+    });
+    await Bun.sleep(35);
+    expect(h2.spokenUtterances.length).toBe(2);
+    h2.spokenUtterances[1]!.onend?.();
+    await Bun.sleep(5);
+
+    h2.receive({
+      type: "send_receipt_audio",
+      receiptId: 6,
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+    expect(h2.bufferSources.length).toBe(1);
+  });
+
+  test("review6 中1: late send_receipt_audio arriving while receipt is still queued behind a brief (after fallback timeout) is preserved and played", async () => {
+    const h = createBrowserHarness();
+    h.state.callPhase = "standby";
+    h.state.voiceMode = "standby";
+
+    // Standby brief is currently playing.
+    h.receive({
+      type: "speak_brief",
+      speakId: 1,
+      brief: { paneId: "t1", label: "api Claude", status: "done", spoken: "正在播简报" },
+      spokenText: "正在播简报",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 5000,
+    });
+    await Bun.sleep(5);
+    expect(h.state.briefSpeaking).toBe(true);
+    expect(h.bufferSources.length).toBe(1);
+
+    // Receipt arrives while brief is playing, with audioPending=true and short fallback timeout.
+    h.receive({
+      type: "send_receipt",
+      receiptId: 11,
+      items: [{ callId: "c-11", target: "t2", paneId: "t2", label: "web Claude", ok: true }],
+      spokenText: "已发到 web Claude",
+      audio: null,
+      audioPending: true,
+      audioFallbackMs: 20,
+    });
+
+    // Wait past fallback timeout while brief is STILL playing -> item.pending flips false while still queued!
+    await Bun.sleep(35);
+    expect(h.state.receiptSpeaking).toBe(false);
+    expect(h.spokenUtterances.length).toBe(0);
+
+    // Late valid audio arrives for receiptId 11 while it is STILL waiting in receiptQueue!
+    h.receive({
+      type: "send_receipt_audio",
+      receiptId: 11,
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+
+    // Brief finishes -> receipt MUST play via Web Audio (server audio), NOT browser speechSynthesis!
+    h.bufferSources[0]!.onended?.();
+    await Bun.sleep(5);
+    expect(h.state.receiptSpeaking).toBe(true);
+    expect(h.bufferSources.length).toBe(2);
+    expect(h.spokenUtterances.length).toBe(0);
+  });
+
+  test("review6 中2: post-brief listen window is restored after a queued receipt finishes playing", async () => {
+    const h = createBrowserHarness();
+    h.state.callPhase = "standby";
+    h.state.voiceMode = "standby";
+
+    // Decision brief plays in standby.
+    h.receive({
+      type: "speak_brief",
+      speakId: 1,
+      brief: { paneId: "t1", label: "daily-work Claude", status: "blocked", spoken: "是否合并？", decision: "是否合并？" },
+      spokenText: "是否合并？",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+      listenWindowMs: 80,
+    });
+    await Bun.sleep(5);
+    expect(h.state.briefSpeaking).toBe(true);
+
+    // Receipt arrives during brief playback (queued).
+    h.receive({
+      type: "send_receipt",
+      receiptId: 1,
+      items: [{ callId: "c-1", target: "t2", paneId: "t2", label: "web Claude", ok: true }],
+      spokenText: "已发到 web Claude",
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+
+    // Brief finishes -> sends brief_tts_done(1), starts playing receipt (no listen window yet).
+    h.bufferSources[0]!.onended?.();
+    await Bun.sleep(5);
+    expect(h.sentMessages).toContainEqual({ type: "brief_tts_done", speakId: 1 });
+    expect(h.state.receiptSpeaking).toBe(true);
+    expect(h.state.briefListening).toBe(false);
+    expect(h.micRequests).toBe(0);
+
+    // Server sends brief_tts_idle(1) while receipt is playing.
+    h.receive({ type: "brief_tts_idle", speakId: 1 });
+    await Bun.sleep(5);
+    expect(h.state.briefListening).toBe(false);
+    expect(h.micRequests).toBe(0);
+
+    // Receipt finishes -> listen window MUST now open and request mic!
+    h.bufferSources[1]!.onended?.();
+    await Bun.sleep(5);
+    expect(h.state.receiptSpeaking).toBe(false);
+    expect(h.state.briefListening).toBe(true);
+    expect(h.micRequests).toBe(1);
+
+    h.resolveMic();
+    await Bun.sleep(95);
+    expect(h.state.briefListening).toBe(false);
+    expect(h.tracksStopped).toBe(1);
+  });
+
+  test("review7 3: live_closed preserves queued receipts and plays late send_receipt_audio", async () => {
+    const h = createBrowserHarness();
+
+    // Open Live call (not armed in standby -> live_closed transitions to idle).
+    h.receive({ type: "remote_command", action: "start" });
+    await Bun.sleep(5);
+    h.resolveMic();
+    await Bun.sleep(10);
+    h.receive({ type: "live_ready", model: "gemini-4-live", resumed: false });
+    expect(h.state.callPhase).toBe("live");
+
+    // Receive text receipt while audio synthesis is still pending.
+    h.receive({
+      type: "send_receipt",
+      receiptId: 7,
+      items: [{ callId: "c-7", target: "t4n", paneId: "t4n", label: "daily-work Claude", ok: true }],
+      spokenText: "已发到 daily-work Claude",
+      audio: null,
+      audioPending: true,
+    });
+    await Bun.sleep(5);
+    expect(h.state.receiptSpeaking).toBe(false);
+    expect(h.bufferSources.length).toBe(0);
+
+    // Live session drops (resume failed), page WebSocket remains open -> live_closed + voice_state(idle).
+    h.receive({ type: "live_closed", reason: "resume_failed" });
+    h.receive({ type: "voice_state", state: "idle", reason: "resume_failed" });
+    expect(h.state.callPhase).toBe("idle");
+
+    // Late valid audio arrives for receiptId 7 -> MUST still play!
+    h.receive({
+      type: "send_receipt_audio",
+      receiptId: 7,
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+    expect(h.state.receiptSpeaking).toBe(true);
+    expect(h.bufferSources.length).toBe(1);
+
+    h.bufferSources[0]!.onended?.();
+    expect(h.state.receiptSpeaking).toBe(false);
   });
 });
