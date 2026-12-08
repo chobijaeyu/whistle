@@ -27,14 +27,12 @@ export function cleanTranscript(raw: string, maxChars = 12000): string {
   const lines = noAnsi.split("\n");
   const kept: string[] = [];
   let inFence = false;
-  let fenceLines = 0;
 
   for (const line of lines) {
     const trimmed = line.trim();
     if (trimmed.startsWith("```")) {
       if (!inFence) {
         inFence = true;
-        fenceLines = 0;
         kept.push("[code block]");
       } else {
         inFence = false;
@@ -42,8 +40,7 @@ export function cleanTranscript(raw: string, maxChars = 12000): string {
       continue;
     }
     if (inFence) {
-      fenceLines++;
-      if (fenceLines <= 3) kept.push(line);
+      kept.push(line.trimEnd());
       continue;
     }
     if (!trimmed || BOX_BORDER_RE.test(trimmed)) continue;

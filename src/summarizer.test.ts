@@ -32,25 +32,6 @@ describe("cleanTranscript", () => {
     expect(cleanTranscript(raw)).toBe("✓ Tests passed\nReady to commit?");
   });
 
-  test("collapses long fenced code blocks while preserving prose", () => {
-    const raw = [
-      "Updated the router:",
-      "```ts",
-      "line 1",
-      "line 2",
-      "line 3",
-      "line 4",
-      "line 5",
-      "```",
-      "Should I push to origin?",
-    ].join("\n");
-    const cleaned = cleanTranscript(raw);
-    expect(cleaned).toContain("[code block]");
-    expect(cleaned).toContain("line 3");
-    expect(cleaned).not.toContain("line 4");
-    expect(cleaned).toContain("Should I push to origin?");
-  });
-
   test("keeps up to 12000 characters and omits the middle of longer output", () => {
     const exact = "文".repeat(12000);
     expect(cleanTranscript(exact)).toBe(exact);
@@ -60,6 +41,11 @@ describe("cleanTranscript", () => {
     expect(cleaned.endsWith("最后一步")).toBe(true);
     expect(cleaned).not.toContain("中间内容");
     expect(cleaned.length).toBeLessThanOrEqual(12000);
+  });
+
+  test("keeps every line of fenced code blocks so prompts can be quoted", () => {
+    const raw = "说明\n```\n第一行\n第二行\n第三行\n第四行\n第五行\n```\n结束";
+    expect(cleanTranscript(raw)).toBe("说明\n[code block]\n第一行\n第二行\n第三行\n第四行\n第五行\n结束");
   });
 
   test("reads and cleans the last 400 lines for the briefing model", async () => {
