@@ -179,6 +179,7 @@ export interface InFlightSendCall {
   target: string;
   message?: string;
   startedAt: number;
+  diagTurnSeq?: number;
 }
 
 export interface RecentSpokenBrief {
@@ -252,6 +253,7 @@ export interface ClientSocketData {
   nextFallbackSendCallSeq: number;
   liveBriefContext: DiagBriefContextItem[];
   recentLiveTurns: DiagTurnRecord[];
+  diagTurnSeq: number;
   currentTurnUserText: string;
   currentTurnAssistantText: string;
   currentTurnSendCalls: DiagSendCallRecord[];
@@ -294,6 +296,7 @@ export function createClientSocketData(pace: SpeechPace, lastActiveSeq = 0): Cli
     nextFallbackSendCallSeq: 0,
     liveBriefContext: [],
     recentLiveTurns: [],
+    diagTurnSeq: 0,
     currentTurnUserText: "",
     currentTurnAssistantText: "",
     currentTurnSendCalls: [],
@@ -537,6 +540,7 @@ export class VoiceCoordinator {
   }
 
   private resetCurrentDiagTurn(ws: VoiceClient): void {
+    ws.data.diagTurnSeq += 1;
     ws.data.currentTurnUserText = "";
     ws.data.currentTurnAssistantText = "";
     ws.data.currentTurnSendCalls = [];
@@ -564,8 +568,12 @@ export class VoiceCoordinator {
     }
   }
 
-  private settleReceiptsOnSessionEnd(ws: VoiceClient): void {
-    this.resetLiveDiagContext(ws);
+  private settleReceiptsOnSessionEnd(ws: VoiceClient, clearHistoryContext = false): void {
+    if (clearHistoryContext) {
+      this.resetLiveDiagContext(ws);
+    } else {
+      this.resetCurrentDiagTurn(ws);
+    }
     if (ws.data.pendingReceiptItems.length > 0) {
       this.flushPendingReceipts(ws);
     }
@@ -662,7 +670,9 @@ export class VoiceCoordinator {
       ...(reason ? { reason } : {}),
     };
 
-    if (trackInCurrentTurn) {
+    const belongsToCurrentTurn =
+      trackInCurrentTurn && (!inFlight || inFlight.diagTurnSeq === ws.data.diagTurnSeq);
+    if (belongsToCurrentTurn) {
       const existing = ws.data.currentTurnSendCalls.find((c) => c.callId === callId);
       const record: DiagSendCallRecord = {
         callId,
@@ -777,7 +787,7 @@ export class VoiceCoordinator {
     if (this.clients.delete(ws)) {
       addUsage(this.archivedUsage, ws.data.usageTracker.snapshot());
     }
-    this.settleReceiptsOnSessionEnd(ws);
+    this.settleReceiptsOnSessionEnd(ws, true);
     if (ws.data.receiptFlushTimer) {
       clearTimeout(ws.data.receiptFlushTimer);
       ws.data.receiptFlushTimer = null;
@@ -1166,7 +1176,11 @@ export class VoiceCoordinator {
       return;
     }
 
-    if (event.type === "tool_call") {
+    if (event.type === "live_ready") {
+      if (!event.resumed) {
+        this.resetLiveDiagContext(ws);
+      }
+    } else if (event.type === "tool_call") {
       if (event.status === "running") {
         this.flushTranscripts(ws);
         ws.data.activeToolCount += 1;
@@ -1179,6 +1193,7 @@ export class VoiceCoordinator {
             target,
             ...(message ? { message } : {}),
             startedAt: this.now(),
+            diagTurnSeq: ws.data.diagTurnSeq,
           });
           ws.data.currentTurnSendCalls.push({
             callId,

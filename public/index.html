@@ -2590,12 +2590,12 @@
       renderChrome();
     }
 
-    function disarmLocally(notifyServer = true) {
+    function disarmLocally(notifyServer = true, keepReceipts = false) {
       callAttemptId += 1;
       preRollFrames = [];
       connectingAudioBuffer = [];
       stopBriefTts(false);
-      stopReceiptTts();
+      if (!keepReceipts) stopReceiptTts();
       stopBriefListen(false);
       stopCooldownTicker();
       state.callPhase = "idle";
@@ -2695,7 +2695,7 @@
           if (msg.state === "standby" && state.callPhase !== "standby") {
             enterStandbyLocally(false);
           } else if (msg.state === "idle" && state.callPhase !== "idle") {
-            disarmLocally(false);
+            disarmLocally(false, msg.reason !== "user_stopped");
           } else {
             syncCooldownTicker();
             renderChrome();
@@ -2799,12 +2799,12 @@
           appendError(msg.message);
           if (state.callPhase === "connecting") {
             if (state.voiceMode === "standby") enterStandbyLocally(false);
-            else disarmLocally(false);
+            else disarmLocally(false, true);
           }
         } else if (msg.type === "live_closed") {
           if (state.callPhase === "live" || state.callPhase === "connecting") {
             if (state.voiceMode === "standby") enterStandbyLocally(false);
-            else disarmLocally(false);
+            else disarmLocally(false, true);
           }
         }
       };

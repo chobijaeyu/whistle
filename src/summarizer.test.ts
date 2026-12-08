@@ -295,4 +295,24 @@ describe("diagnoseUnsentTurn and WHISTLE_DIAG_UNSENT config", () => {
     nextResponse = "not json";
     await expect(diagnoseUnsentTurn(ai, cfg, input)).rejects.toThrow();
   });
+
+  test("review7 2: buildUnsentDiagPrompt includes brief spoken text in addition to headline and decision", () => {
+    const prompt = buildUnsentDiagPrompt({
+      turns: [{ user: "照刚才的建议执行", assistant: "好的。" }],
+      sendCalls: [],
+      briefContext: [
+        {
+          paneId: "t4n",
+          label: "daily-work Claude",
+          status: "done",
+          headline: "测试方案已准备",
+          spoken: "是否将冒烟测试交给 B？",
+          decision: "是否按建议执行？",
+        },
+      ],
+    });
+    expect(prompt).toContain("测试方案已准备");
+    expect(prompt).toContain("是否将冒烟测试交给 B？");
+    expect(prompt).toContain("是否按建议执行？");
+  });
 });

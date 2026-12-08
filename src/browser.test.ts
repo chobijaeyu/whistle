@@ -1273,4 +1273,47 @@ describe("public/index.html call startup cancellation and mic lifecycle", () => 
     expect(h.state.briefListening).toBe(false);
     expect(h.tracksStopped).toBe(1);
   });
+
+  test("review7 3: live_closed preserves queued receipts and plays late send_receipt_audio", async () => {
+    const h = createBrowserHarness();
+
+    // Open Live call (not armed in standby -> live_closed transitions to idle).
+    h.receive({ type: "remote_command", action: "start" });
+    await Bun.sleep(5);
+    h.resolveMic();
+    await Bun.sleep(10);
+    h.receive({ type: "live_ready", model: "gemini-4-live", resumed: false });
+    expect(h.state.callPhase).toBe("live");
+
+    // Receive text receipt while audio synthesis is still pending.
+    h.receive({
+      type: "send_receipt",
+      receiptId: 7,
+      items: [{ callId: "c-7", target: "t4n", paneId: "t4n", label: "daily-work Claude", ok: true }],
+      spokenText: "已发到 daily-work Claude",
+      audio: null,
+      audioPending: true,
+    });
+    await Bun.sleep(5);
+    expect(h.state.receiptSpeaking).toBe(false);
+    expect(h.bufferSources.length).toBe(0);
+
+    // Live session drops (resume failed), page WebSocket remains open -> live_closed + voice_state(idle).
+    h.receive({ type: "live_closed", reason: "resume_failed" });
+    h.receive({ type: "voice_state", state: "idle", reason: "resume_failed" });
+    expect(h.state.callPhase).toBe("idle");
+
+    // Late valid audio arrives for receiptId 7 -> MUST still play!
+    h.receive({
+      type: "send_receipt_audio",
+      receiptId: 7,
+      audio: { data: "AAAAAA==", mimeType: "audio/pcm;rate=24000" },
+    });
+    await Bun.sleep(5);
+    expect(h.state.receiptSpeaking).toBe(true);
+    expect(h.bufferSources.length).toBe(1);
+
+    h.bufferSources[0]!.onended?.();
+    expect(h.state.receiptSpeaking).toBe(false);
+  });
 });

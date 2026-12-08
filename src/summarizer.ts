@@ -384,7 +384,7 @@ export function buildUnsentDiagPrompt(input: UnsentDiagInput): string {
       ? ["(none)"]
       : input.briefContext.map(
           (b, i) =>
-            `${i + 1}. ${b.label} (pane_id=${b.paneId}, status=${b.status}) | headline: ${b.headline}${b.decision ? ` | decision: ${b.decision}` : ""}`,
+            `${i + 1}. ${b.label} (pane_id=${b.paneId}, status=${b.status}) | headline: ${b.headline} | spoken: ${b.spoken}${b.decision ? ` | decision: ${b.decision}` : ""}`,
         );
 
   const turnLines =

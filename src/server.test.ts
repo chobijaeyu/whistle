@@ -1755,4 +1755,130 @@ describe("VoiceCoordinator multi-tab targeting, TTS-only briefs, and session own
 
     hub.removeClient(tab);
   });
+
+  test("review7 1: late send_to_agent result from turn 1 is NOT attributed to turn 2's diag_unsent input", async () => {
+    const receivedInputs: UnsentDiagInput[] = [];
+    const { factory, created } = createControllableBridgeFactory();
+    const hub = new VoiceCoordinator({
+      cooldownSec: 0,
+      pendingBriefs: new PendingBriefQueue(20),
+      createBridge: factory,
+      diagnoseUnsent: async (input) => {
+        receivedInputs.push(input);
+        return { unsent: false, reason: "ok" };
+      },
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    await hub.openLiveForClient(tab);
+
+    // Turn 1: starts A1 (remains running at turn_complete).
+    created[0]!.emit({ type: "transcript", role: "user", text: "让 A 检查日志" });
+    created[0]!.emit({
+      type: "tool_call",
+      callId: "A1",
+      name: "send_to_agent",
+      args: { target: "t1", message: "检查日志" },
+      status: "running",
+    });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "正在发给 A。" });
+    created[0]!.emit({ type: "turn_complete" });
+    await Bun.sleep(10);
+
+    expect(receivedInputs.length).toBe(1);
+    expect(receivedInputs[0]!.sendCalls.map((c) => `${c.callId}:${c.status}`)).toEqual(["A1:running"]);
+
+    // Turn 2: user asks again, model makes ZERO new tool calls, while turn 1's A1 finishes late during turn 2!
+    created[0]!.emit({ type: "transcript", role: "user", text: "再让 A 检查日志" });
+    created[0]!.emit({
+      type: "tool_call",
+      callId: "A1",
+      name: "send_to_agent",
+      args: { target: "t1", message: "检查日志" },
+      status: "done",
+      summary: "sent to api Claude",
+      result: { ok: true, pane_id: "t1", label: "api Claude", sent: "检查日志" },
+    });
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "好的。" });
+    created[0]!.emit({ type: "turn_complete" });
+    await Bun.sleep(10);
+
+    // Turn 2's diagnostic input MUST have 0 sendCalls (A1 belonged to turn 1!), while A1's receipt still arrives.
+    expect(receivedInputs.length).toBe(2);
+    expect(receivedInputs[1]!.sendCalls).toEqual([]);
+    const receipts = tab.messages.filter((m) => m.type === "send_receipt");
+    expect(receipts.length).toBe(1);
+    expect(receipts[0]?.type === "send_receipt" ? receipts[0].items[0]?.callId : null).toBe("A1");
+
+    hub.removeClient(tab);
+  });
+
+  test("review7 2: diag_unsent preserves recent turns and brief context (with spoken) across standby on resumed Live session, and clears on fresh session", async () => {
+    const receivedInputs: UnsentDiagInput[] = [];
+    const resumeFlags = [false, true, false];
+    const { factory, created } = createControllableBridgeFactory(async (rec, idx) => {
+      rec.open = true;
+      rec.emit({ type: "live_ready", model: "gemini-4-live", resumed: resumeFlags[idx] ?? false });
+    });
+    const hub = new VoiceCoordinator({
+      cooldownSec: 0,
+      pendingBriefs: new PendingBriefQueue(20),
+      createBridge: factory,
+      diagnoseUnsent: async (input) => {
+        receivedInputs.push(input);
+        return { unsent: false, reason: "ok" };
+      },
+    });
+
+    const tab = makeClient();
+    hub.addClient(tab);
+    await hub.openLiveForClient(tab);
+
+    // Session 1: brief context + turn 1.
+    hub.deliverBrief(
+      makeBrief("t4n", "是否将冒烟测试交给 B？", {
+        label: "daily-work Claude",
+        status: "done",
+        headline: "测试方案已准备",
+        decision: "是否按建议执行？",
+      }),
+    );
+    created[0]!.emit({ type: "transcript", role: "assistant", text: "方案已准备好，是否将冒烟测试交给 B？" });
+    created[0]!.emit({ type: "turn_complete" });
+    await Bun.sleep(10);
+    expect(receivedInputs.length).toBe(1);
+
+    // Enter standby, then resume SAME Live session (resumed: true).
+    hub.enterStandby(tab, "cooldown_expired");
+    await hub.openLiveForClient(tab);
+
+    created[1]!.emit({ type: "transcript", role: "user", text: "照刚才的建议执行" });
+    created[1]!.emit({ type: "transcript", role: "assistant", text: "好的。" });
+    created[1]!.emit({ type: "turn_complete" });
+    await Bun.sleep(10);
+
+    expect(receivedInputs.length).toBe(2);
+    expect(receivedInputs[1]!.turns).toEqual([
+      { user: "", assistant: "方案已准备好，是否将冒烟测试交给 B？" },
+      { user: "照刚才的建议执行", assistant: "好的。" },
+    ]);
+    expect(receivedInputs[1]!.briefContext.length).toBe(1);
+    expect(receivedInputs[1]!.briefContext[0]?.spoken).toBe("是否将冒烟测试交给 B？");
+
+    // Enter standby, then open a FRESH Live session (resumed: false) -> old session context must be cleared!
+    hub.enterStandby(tab, "user_standby");
+    await hub.openLiveForClient(tab);
+
+    created[2]!.emit({ type: "transcript", role: "user", text: "你好" });
+    created[2]!.emit({ type: "transcript", role: "assistant", text: "你好！" });
+    created[2]!.emit({ type: "turn_complete" });
+    await Bun.sleep(10);
+
+    expect(receivedInputs.length).toBe(3);
+    expect(receivedInputs[2]!.turns).toEqual([{ user: "你好", assistant: "你好！" }]);
+    expect(receivedInputs[2]!.briefContext).toEqual([]);
+
+    hub.removeClient(tab);
+  });
 });
