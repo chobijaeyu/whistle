@@ -311,3 +311,152 @@ export async function mergeBriefsForSpeech(
     return fallback;
   }
 }
+
+export interface DiagTurnRecord {
+  user: string;
+  assistant: string;
+}
+
+export interface DiagSendCallRecord {
+  callId: string;
+  target: string;
+  paneId?: string;
+  label?: string;
+  message?: string;
+  status: "running" | "done" | "error";
+  ok?: boolean;
+  reason?: string;
+}
+
+export interface DiagBriefContextItem {
+  paneId: string;
+  label: string;
+  status: AgentBrief["status"];
+  headline: string;
+  spoken: string;
+  decision: string | null;
+}
+
+export interface UnsentDiagInput {
+  turns: DiagTurnRecord[];
+  sendCalls: DiagSendCallRecord[];
+  briefContext: DiagBriefContextItem[];
+}
+
+export interface UnsentDiagResult {
+  unsent: boolean;
+  target?: string;
+  what?: string;
+  reason: string;
+}
+
+export type UnsentDiagnoser = (input: UnsentDiagInput) => Promise<UnsentDiagResult>;
+
+const UNSENT_DIAG_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    unsent: {
+      type: Type.BOOLEAN,
+      description:
+        "True if in the latest turn the user requested sending an instruction to an agent or agreed to an actionable proposal, yet no successful send_to_agent call (ok=true) fulfilled it in this turn.",
+    },
+    target: {
+      type: Type.STRING,
+      nullable: true,
+      description: "Intended target agent label or pane_id if unsent is true; otherwise null.",
+    },
+    what: {
+      type: Type.STRING,
+      nullable: true,
+      description: "Short summary of the instruction that was not sent if unsent is true; otherwise null.",
+    },
+    reason: {
+      type: Type.STRING,
+      description: "Concise reason explaining why unsent is true or false.",
+    },
+  },
+  required: ["unsent", "reason"],
+};
+
+export function buildUnsentDiagPrompt(input: UnsentDiagInput): string {
+  const briefLines =
+    input.briefContext.length === 0
+      ? ["(none)"]
+      : input.briefContext.map(
+          (b, i) =>
+            `${i + 1}. ${b.label} (pane_id=${b.paneId}, status=${b.status}) | headline: ${b.headline}${b.decision ? ` | decision: ${b.decision}` : ""}`,
+        );
+
+  const turnLines =
+    input.turns.length === 0
+      ? ["(none)"]
+      : input.turns.map((t, i) => {
+          const tag = i === input.turns.length - 1 ? "CURRENT TURN" : `PREV TURN ${i + 1}`;
+          return `[${tag}]\nUser: ${t.user || "(empty)"}\nAssistant: ${t.assistant || "(empty)"}`;
+        });
+
+  const callLines =
+    input.sendCalls.length === 0
+      ? ["(none)"]
+      : input.sendCalls.map(
+          (c, i) =>
+            `${i + 1}. callId=${c.callId} target=${c.target}${c.paneId ? ` paneId=${c.paneId}` : ""}${c.label ? ` label=${c.label}` : ""} status=${c.status} ok=${c.ok ?? "pending"}${c.reason ? ` reason=${c.reason}` : ""}${c.message ? ` message=${c.message}` : ""}`,
+        );
+
+  return [
+    `You are a silent post-turn diagnostic auditor for Whistle (a voice companion that forwards instructions to coding agents via send_to_agent).`,
+    `Judge ONLY the latest turn ([CURRENT TURN]) in light of the prior turns and brief context:`,
+    `- Set unsent=true ONLY when the user explicitly asked to send/forward an instruction to an agent OR agreed to an actionable proposal expecting Whistle to send it, AND there is NO successful send_to_agent call (ok=true) fulfilling it in [CURRENT TURN].`,
+    `- Set unsent=false for normal chat, questions, status checks, sleep/exit requests, user rejecting/deferring, clarifying ambiguous targets, or when send_to_agent succeeded (ok=true) or is still running.`,
+    `- Output JSON strictly matching the schema.`,
+    ``,
+    `Brief context currently held by Live:`,
+    ...briefLines,
+    ``,
+    `Recent conversation turns:`,
+    ...turnLines,
+    ``,
+    `send_to_agent calls in [CURRENT TURN]:`,
+    ...callLines,
+  ].join("\n");
+}
+
+export async function diagnoseUnsentTurn(
+  ai: GoogleGenAI,
+  config: Pick<WhistleConfig, "summaryModel" | "summaryThinking">,
+  input: UnsentDiagInput,
+): Promise<UnsentDiagResult> {
+  const response = await ai.models.generateContent({
+    model: config.summaryModel,
+    contents: buildUnsentDiagPrompt(input),
+    config: {
+      responseMimeType: "application/json",
+      responseSchema: UNSENT_DIAG_SCHEMA,
+      thinkingConfig: { thinkingLevel: config.summaryThinking },
+    },
+  });
+
+  const rawText = response.text?.trim();
+  if (!rawText) {
+    throw new Error("Empty response from unsent diagnoser");
+  }
+  const parsed = JSON.parse(rawText) as {
+    unsent?: unknown;
+    target?: unknown;
+    what?: unknown;
+    reason?: unknown;
+  };
+  if (typeof parsed.unsent !== "boolean") {
+    throw new Error("Invalid unsent diagnoser payload: missing boolean unsent");
+  }
+
+  const target = typeof parsed.target === "string" ? parsed.target.trim() : "";
+  const what = typeof parsed.what === "string" ? parsed.what.trim() : "";
+  const reason = typeof parsed.reason === "string" ? parsed.reason.trim() : "";
+  return {
+    unsent: parsed.unsent,
+    ...(target ? { target } : {}),
+    ...(what ? { what } : {}),
+    reason,
+  };
+}

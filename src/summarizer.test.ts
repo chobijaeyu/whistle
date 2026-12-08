@@ -6,7 +6,9 @@ import {
   MAX_SPOKEN_BRIEF_AGE_MS,
   buildMergeBriefsPrompt,
   buildSummaryPrompt,
+  buildUnsentDiagPrompt,
   cleanTranscript,
+  diagnoseUnsentTurn,
   formatFallbackSpoken,
   formatMergedBriefsFallback,
   isBriefTooOldToSpeak,
@@ -15,6 +17,7 @@ import {
   summarizeAgentOutput,
   type AgentBrief,
 } from "./summarizer.ts";
+import { loadConfig } from "./config.ts";
 
 describe("cleanTranscript", () => {
   test("strips ANSI escapes and ASCII box borders", () => {
@@ -220,5 +223,76 @@ describe("brief age cutoff, prioritization, and merged briefing", () => {
     const fallbackText = await mergeBriefsForSpeech(failingAi, cfg, [bDone, bBlocked]);
     expect(fallbackText).toContain("whistle Claude 在等你批准发布。");
     expect(fallbackText).toContain("api Codex已完成");
+  });
+});
+
+describe("diagnoseUnsentTurn and WHISTLE_DIAG_UNSENT config", () => {
+  test("WHISTLE_DIAG_UNSENT defaults to true and can be disabled via env", () => {
+    expect(loadConfig({}).diagUnsent).toBe(true);
+    expect(loadConfig({ WHISTLE_DIAG_UNSENT: "true" }).diagUnsent).toBe(true);
+    expect(loadConfig({ WHISTLE_DIAG_UNSENT: "false" }).diagUnsent).toBe(false);
+    expect(loadConfig({ WHISTLE_DIAG_UNSENT: "0" }).diagUnsent).toBe(false);
+    expect(loadConfig({ WHISTLE_DIAG_UNSENT: "off" }).diagUnsent).toBe(false);
+  });
+
+  test("diagnoseUnsentTurn calls summaryModel with turns, sendCalls, and briefContext and parses JSON schema", async () => {
+    const calls: Array<{ model: string; contents: string }> = [];
+    let nextResponse = JSON.stringify({
+      unsent: true,
+      target: "daily-work Claude",
+      what: "把补充修复提示词发给 Gemini",
+      reason: "用户回复「好的」同意了提议，但本轮没有调用 send_to_agent。",
+    });
+    const ai = {
+      models: {
+        generateContent: async (req: { model: string; contents: string }) => {
+          calls.push(req);
+          return { text: nextResponse };
+        },
+      },
+    } as unknown as GoogleGenAI;
+    const cfg = { summaryModel: "gemini-4-hydrogen", summaryThinking: "low" } as unknown as Pick<
+      WhistleConfig,
+      "summaryModel" | "summaryThinking"
+    >;
+
+    const input = {
+      turns: [
+        { user: "", assistant: "Claude 建议把补充提示词一起发给 Gemini。" },
+        { user: "好的。", assistant: "那请把这套补充提示词发送给 Gemini。" },
+      ],
+      sendCalls: [],
+      briefContext: [
+        {
+          paneId: "t4n",
+          label: "daily-work Claude",
+          status: "done" as const,
+          headline: "准备好补充提示词",
+          spoken: "准备好补充提示词",
+          decision: "是否把补充提示词发给 Gemini？",
+        },
+      ],
+    };
+
+    const prompt = buildUnsentDiagPrompt(input);
+    expect(prompt).toContain("daily-work Claude");
+    expect(prompt).toContain("好的。");
+    expect(prompt).toContain("[CURRENT TURN]");
+
+    const r1 = await diagnoseUnsentTurn(ai, cfg, input);
+    expect(calls[0]?.model).toBe("gemini-4-hydrogen");
+    expect(r1).toEqual({
+      unsent: true,
+      target: "daily-work Claude",
+      what: "把补充修复提示词发给 Gemini",
+      reason: "用户回复「好的」同意了提议，但本轮没有调用 send_to_agent。",
+    });
+
+    nextResponse = JSON.stringify({ unsent: false, target: null, what: null, reason: "普通闲聊，无需发送。" });
+    const r2 = await diagnoseUnsentTurn(ai, cfg, input);
+    expect(r2).toEqual({ unsent: false, reason: "普通闲聊，无需发送。" });
+
+    nextResponse = "not json";
+    await expect(diagnoseUnsentTurn(ai, cfg, input)).rejects.toThrow();
   });
 });

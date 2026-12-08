@@ -14,6 +14,7 @@ import {
   type UsageSnapshot,
 } from "./live.ts";
 import {
+  diagnoseUnsentTurn,
   formatMergedBriefsFallback,
   isBriefTooOldToSpeak,
   mergeBriefsForSpeech,
@@ -21,6 +22,11 @@ import {
   summarizeAgentOutput,
   type AgentBrief,
   type BriefMerger,
+  type DiagBriefContextItem,
+  type DiagSendCallRecord,
+  type DiagTurnRecord,
+  type UnsentDiagInput,
+  type UnsentDiagnoser,
 } from "./summarizer.ts";
 import {
   computeListenWindowMs,
@@ -62,16 +68,6 @@ export class BriefGate {
 
 function isDecisionBrief(brief: Pick<AgentBrief, "status" | "decision">): boolean {
   return brief.status === "blocked" || Boolean(brief.decision?.trim());
-}
-
-const PLACEHOLDER_DECISIONS = new Set(["等待确认", "需要查看详情"]);
-
-function hasExplicitProposal(brief: Pick<AgentBrief, "decision" | "model">): boolean {
-  const decision = brief.decision?.trim();
-  if (!decision) return false;
-  if (PLACEHOLDER_DECISIONS.has(decision)) return false;
-  if (brief.model === "none" || brief.model.endsWith("(fallback)")) return false;
-  return true;
 }
 
 /**
@@ -183,27 +179,6 @@ export interface InFlightSendCall {
   target: string;
   message?: string;
   startedAt: number;
-  pendingSendId?: string;
-}
-
-export interface ActiveProposal {
-  id: string;
-  paneId: string;
-  label: string;
-  summary: string;
-  createdAt: number;
-}
-
-export interface PendingSendRequest {
-  id: string;
-  proposalId?: string;
-  paneId: string;
-  label: string;
-  proposalSummary: string;
-  userText: string;
-  createdAt: number;
-  boundCallIds: string[];
-  called: boolean;
 }
 
 export interface RecentSpokenBrief {
@@ -246,24 +221,6 @@ export function formatSendReceiptSpeech(items: readonly SendReceiptItem[]): stri
     .join("；");
 }
 
-const PROPOSAL_REJECT_RE =
-  /(?:不要|不用|不行|不同意|先别|别发|别改|别修|别动|算了|取消|跳过|不改了|不修了|不发了|不合并)/;
-
-const PROPOSAL_EXACT_APPROVAL_RE =
-  /^(?:好|好的|好啊|好呀|好吧|行|行的|行吧|可以|可以的|可以吧|同意|没问题|确认|批准|就这么办|照办|开始吧|执行吧|继续吧|发吧|发过去|发过去吧|发给[它他]吧?|去改|去改吧|去修改|去修改吧|去修|去修吧|去执行|去执行吧|去做吧|合并吧|改吧|修吧)$/;
-
-export function classifyProposalResponse(text: string): "approve" | "reject" | "other" {
-  const raw = text.trim();
-  if (!raw || /[?？]/.test(raw)) return "other";
-  if (PROPOSAL_REJECT_RE.test(raw)) return "reject";
-  const normalized = raw.replace(/[。！!，,、.\s]+$/g, "").trim();
-  if (!normalized) return "other";
-  if (PROPOSAL_EXACT_APPROVAL_RE.test(normalized)) {
-    return "approve";
-  }
-  return "other";
-}
-
 export interface ClientSocketData {
   bridge: LiveBridgeLike | null;
   connecting: boolean;
@@ -293,10 +250,11 @@ export interface ClientSocketData {
   receiptDispatchChain: Promise<void>;
   nextReceiptId: number;
   nextFallbackSendCallSeq: number;
-  nextProposalSeq: number;
-  nextPendingSendSeq: number;
-  activeProposal: ActiveProposal | null;
-  pendingSend: PendingSendRequest | null;
+  liveBriefContext: DiagBriefContextItem[];
+  recentLiveTurns: DiagTurnRecord[];
+  currentTurnUserText: string;
+  currentTurnAssistantText: string;
+  currentTurnSendCalls: DiagSendCallRecord[];
 }
 
 export interface VoiceClient {
@@ -334,10 +292,11 @@ export function createClientSocketData(pace: SpeechPace, lastActiveSeq = 0): Cli
     receiptDispatchChain: Promise.resolve(),
     nextReceiptId: 0,
     nextFallbackSendCallSeq: 0,
-    nextProposalSeq: 0,
-    nextPendingSendSeq: 0,
-    activeProposal: null,
-    pendingSend: null,
+    liveBriefContext: [],
+    recentLiveTurns: [],
+    currentTurnUserText: "",
+    currentTurnAssistantText: "",
+    currentTurnSendCalls: [],
   };
 }
 
@@ -476,13 +435,7 @@ export type ServerMessage =
       receiptId: number;
       audio: TtsAudio | null;
     }
-  | {
-      type: "warning";
-      kind: string;
-      message: string;
-      spokenText?: string;
-      audio?: TtsAudio | null;
-    }
+  | { type: "warning"; kind: string; message: string }
   | {
       type: "voice_state";
       state: VoiceMode;
@@ -523,6 +476,8 @@ export interface VoiceCoordinatorOptions {
   createBridge: BridgeFactory | null;
   synthesizeSpeech?: TtsSynthesizer | null;
   mergeBriefs?: BriefMerger | null;
+  diagnoseUnsent?: UnsentDiagnoser | null;
+  diagModel?: string;
   history?: HistoryWriter | null;
   briefSpeakTimeoutMs?: number;
   receiptBatchWaitMs?: number;
@@ -533,6 +488,8 @@ export interface VoiceCoordinatorOptions {
 
 const RECENT_BRIEF_CONTEXT_TTL_MS = 10 * 60 * 1000;
 const MAX_RECENT_SPOKEN_BRIEFS = 5;
+const MAX_LIVE_BRIEF_CONTEXT = 8;
+const MAX_PREV_DIAG_TURNS = 2;
 const DEFAULT_BRIEF_SPEAK_TIMEOUT_MS = 90_000;
 const DEFAULT_RECEIPT_BATCH_WAIT_MS = 1500;
 
@@ -543,6 +500,8 @@ export class VoiceCoordinator {
   private readonly createBridge: BridgeFactory | null;
   private readonly synthesizeSpeech: TtsSynthesizer | null;
   private readonly mergeBriefs: BriefMerger | null;
+  private readonly diagnoseUnsent: UnsentDiagnoser | null;
+  private readonly diagModel: string;
   private readonly history: HistoryWriter | null;
   private readonly briefSpeakTimeoutMs: number;
   private readonly receiptBatchWaitMs: number;
@@ -558,6 +517,8 @@ export class VoiceCoordinator {
     this.createBridge = options.createBridge;
     this.synthesizeSpeech = options.synthesizeSpeech ?? null;
     this.mergeBriefs = options.mergeBriefs ?? null;
+    this.diagnoseUnsent = options.diagnoseUnsent ?? null;
+    this.diagModel = options.diagModel ?? "gemini-4-hydrogen";
     this.history = options.history ?? null;
     this.briefSpeakTimeoutMs = options.briefSpeakTimeoutMs ?? DEFAULT_BRIEF_SPEAK_TIMEOUT_MS;
     this.receiptBatchWaitMs = options.receiptBatchWaitMs ?? DEFAULT_RECEIPT_BATCH_WAIT_MS;
@@ -575,84 +536,77 @@ export class VoiceCoordinator {
     this.clients.add(ws);
   }
 
-  private clearProposalState(ws: VoiceClient): void {
-    ws.data.activeProposal = null;
-    ws.data.pendingSend = null;
+  private resetCurrentDiagTurn(ws: VoiceClient): void {
+    ws.data.currentTurnUserText = "";
+    ws.data.currentTurnAssistantText = "";
+    ws.data.currentTurnSendCalls = [];
+  }
+
+  private resetLiveDiagContext(ws: VoiceClient): void {
+    this.resetCurrentDiagTurn(ws);
+    ws.data.recentLiveTurns = [];
+    ws.data.liveBriefContext = [];
+  }
+
+  private recordLiveBriefContext(ws: VoiceClient, briefs: readonly AgentBrief[]): void {
+    for (const b of briefs) {
+      ws.data.liveBriefContext.push({
+        paneId: b.paneId,
+        label: b.label,
+        status: b.status,
+        headline: b.headline,
+        spoken: b.spoken,
+        decision: b.decision,
+      });
+    }
+    while (ws.data.liveBriefContext.length > MAX_LIVE_BRIEF_CONTEXT) {
+      ws.data.liveBriefContext.shift();
+    }
   }
 
   private settleReceiptsOnSessionEnd(ws: VoiceClient): void {
-    this.clearProposalState(ws);
+    this.resetLiveDiagContext(ws);
     if (ws.data.pendingReceiptItems.length > 0) {
       this.flushPendingReceipts(ws);
     }
   }
 
-  registerPendingSend(
-    ws: VoiceClient,
-    req: { paneId: string; label: string; proposalSummary: string; userText: string; proposalId?: string },
-  ): PendingSendRequest {
-    const pending: PendingSendRequest = {
-      id: `pending-${++ws.data.nextPendingSendSeq}`,
-      ...(req.proposalId ? { proposalId: req.proposalId } : {}),
-      paneId: req.paneId,
-      label: req.label,
-      proposalSummary: req.proposalSummary,
-      userText: req.userText,
-      createdAt: this.now(),
-      boundCallIds: [],
-      called: false,
-    };
-    ws.data.pendingSend = pending;
-    return pending;
-  }
-
-  private setActiveProposalFromBriefs(
-    ws: VoiceClient,
-    briefs: readonly AgentBrief[],
-    createdAt = this.now(),
-  ): void {
-    for (let i = briefs.length - 1; i >= 0; i--) {
-      const b = briefs[i]!;
-      if (hasExplicitProposal(b)) {
-        ws.data.activeProposal = {
-          id: `prop-${++ws.data.nextProposalSeq}`,
-          paneId: b.paneId,
-          label: b.label,
-          summary: b.decision!.trim(),
-          createdAt,
-        };
-        return;
-      }
-    }
-  }
-
-  private onUserUtterance(ws: VoiceClient, userText: string): void {
-    const proposal = ws.data.activeProposal;
-    if (!proposal) return;
-    if (this.now() - proposal.createdAt > RECENT_BRIEF_CONTEXT_TTL_MS) {
-      ws.data.activeProposal = null;
-      return;
-    }
-    const kind = classifyProposalResponse(userText);
-    if (kind === "reject") {
-      ws.data.activeProposal = null;
-      ws.data.pendingSend = null;
-      return;
-    }
-    if (kind === "approve") {
-      this.registerPendingSend(ws, {
-        proposalId: proposal.id,
-        paneId: proposal.paneId,
-        label: proposal.label,
-        proposalSummary: proposal.summary,
-        userText,
+  private runUnsentDiag(input: UnsentDiagInput): void {
+    if (!this.diagnoseUnsent) return;
+    void this.diagnoseUnsent(input)
+      .then((result) => {
+        if (!result.unsent) return;
+        this.history?.append({
+          type: "diag_unsent",
+          model: this.diagModel,
+          inputSummary: {
+            turns: input.turns,
+            sendCalls: input.sendCalls,
+            briefContext: input.briefContext.map((b) => ({
+              paneId: b.paneId,
+              label: b.label,
+              status: b.status,
+              headline: b.headline,
+              decision: b.decision,
+            })),
+          },
+          result,
+        });
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.history?.append({
+          type: "warning",
+          kind: "diag_unsent_error",
+          message: `漏发诊断调用失败：${msg}`,
+        });
       });
-    }
   }
 
   private handleSendToAgentResult(
     ws: VoiceClient,
     event: Extract<LiveOutboundEvent, { type: "tool_call" }>,
+    trackInCurrentTurn = false,
   ): void {
     let callId = event.callId?.trim();
     let inFlight: InFlightSendCall | undefined;
@@ -673,20 +627,6 @@ export class VoiceCoordinator {
       if (!callId) {
         callId = `send-${++ws.data.nextFallbackSendCallSeq}`;
       }
-    }
-
-    if (inFlight) {
-      if (inFlight.pendingSendId && ws.data.pendingSend?.id === inFlight.pendingSendId) {
-        ws.data.pendingSend.called = true;
-      }
-    } else {
-      if (ws.data.pendingSend) {
-        if (!ws.data.pendingSend.boundCallIds.includes(callId)) {
-          ws.data.pendingSend.boundCallIds.push(callId);
-        }
-        ws.data.pendingSend.called = true;
-      }
-      ws.data.activeProposal = null;
     }
 
     const ok = event.status === "done" && event.result?.["ok"] === true;
@@ -721,6 +661,25 @@ export class VoiceCoordinator {
       ok,
       ...(reason ? { reason } : {}),
     };
+
+    if (trackInCurrentTurn) {
+      const existing = ws.data.currentTurnSendCalls.find((c) => c.callId === callId);
+      const record: DiagSendCallRecord = {
+        callId,
+        target: receiptItem.target,
+        ...(paneId ? { paneId } : {}),
+        label,
+        ...(message ? { message } : {}),
+        status: event.status === "done" ? "done" : "error",
+        ok,
+        ...(reason ? { reason } : {}),
+      };
+      if (existing) {
+        Object.assign(existing, record);
+      } else {
+        ws.data.currentTurnSendCalls.push(record);
+      }
+    }
 
     ws.data.pendingReceiptItems.push(receiptItem);
     this.scheduleReceiptFlush(ws);
@@ -805,57 +764,6 @@ export class VoiceCoordinator {
         this.send(ws, {
           type: "send_receipt_audio",
           receiptId,
-          audio,
-        });
-      })
-      .catch(() => {
-        // Never break the per-client dispatch chain.
-      });
-  }
-
-  private emitUnfulfilledPendingSendWarning(ws: VoiceClient, pending: PendingSendRequest): void {
-    const spokenText = "这条没有发出";
-    const message = `这条没有发出（目标：${pending.label}，已确认「${pending.userText}」，但本轮未调用 send_to_agent）。`;
-    this.history?.append({
-      type: "warning",
-      kind: "pending_send_not_dispatched",
-      message,
-      details: {
-        pendingSendId: pending.id,
-        ...(pending.proposalId ? { proposalId: pending.proposalId } : {}),
-        paneId: pending.paneId,
-        label: pending.label,
-        proposalSummary: pending.proposalSummary,
-        userText: pending.userText,
-      },
-    });
-
-    if (!this.synthesizeSpeech) {
-      this.send(ws, {
-        type: "warning",
-        kind: "pending_send_not_dispatched",
-        message,
-        spokenText,
-        audio: null,
-      });
-      return;
-    }
-
-    ws.data.receiptDispatchChain = ws.data.receiptDispatchChain
-      .then(async () => {
-        if (!this.clients.has(ws)) return;
-        let audio: TtsAudio | null = null;
-        try {
-          audio = await this.synthesizeSpeech!(spokenText);
-        } catch {
-          audio = null;
-        }
-        if (!this.clients.has(ws)) return;
-        this.send(ws, {
-          type: "warning",
-          kind: "pending_send_not_dispatched",
-          message,
-          spokenText,
           audio,
         });
       })
@@ -996,7 +904,9 @@ export class VoiceCoordinator {
       ws.data.pendingUserTranscript = "";
       if (userText) {
         this.history?.append({ type: "user_transcript", text: userText, source: "voice" });
-        this.onUserUtterance(ws, userText);
+        ws.data.currentTurnUserText = ws.data.currentTurnUserText
+          ? `${ws.data.currentTurnUserText}\n${userText}`
+          : userText;
       }
     }
     if (!role || role === "assistant") {
@@ -1004,6 +914,9 @@ export class VoiceCoordinator {
       ws.data.pendingAssistantTranscript = "";
       if (assistantText) {
         this.history?.append({ type: "assistant_transcript", text: assistantText });
+        ws.data.currentTurnAssistantText = ws.data.currentTurnAssistantText
+          ? `${ws.data.currentTurnAssistantText}\n${assistantText}`
+          : assistantText;
       }
     }
   }
@@ -1038,13 +951,7 @@ export class VoiceCoordinator {
     try {
       if (bridge.seedBriefContext(freshBriefs)) {
         ws.data.recentSpokenBriefs = [];
-        for (let i = freshEntries.length - 1; i >= 0; i--) {
-          const entry = freshEntries[i]!;
-          if (hasExplicitProposal(entry.brief)) {
-            this.setActiveProposalFromBriefs(ws, [entry.brief], entry.spokenAt);
-            break;
-          }
-        }
+        this.recordLiveBriefContext(ws, freshBriefs);
       }
     } catch {
       // Keep context for retry if bridge failed mid-send.
@@ -1221,6 +1128,7 @@ export class VoiceCoordinator {
     try {
       const sent = bridge.announceBriefs(fresh);
       if (sent) {
+        this.recordLiveBriefContext(ws, fresh);
         this.history?.append({
           type: "brief_spoken",
           mode: "live",
@@ -1264,13 +1172,6 @@ export class VoiceCoordinator {
         ws.data.activeToolCount += 1;
         if (event.name === "send_to_agent") {
           const callId = event.callId?.trim() || `send-${++ws.data.nextFallbackSendCallSeq}`;
-          let boundPendingSendId: string | undefined;
-          if (ws.data.pendingSend) {
-            boundPendingSendId = ws.data.pendingSend.id;
-            ws.data.pendingSend.boundCallIds.push(callId);
-            ws.data.pendingSend.called = true;
-          }
-          ws.data.activeProposal = null;
           const target = typeof event.args["target"] === "string" ? event.args["target"].trim() : "";
           const message = typeof event.args["message"] === "string" ? event.args["message"].trim() : undefined;
           ws.data.inFlightSendCalls.set(callId, {
@@ -1278,7 +1179,12 @@ export class VoiceCoordinator {
             target,
             ...(message ? { message } : {}),
             startedAt: this.now(),
-            ...(boundPendingSendId ? { pendingSendId: boundPendingSendId } : {}),
+          });
+          ws.data.currentTurnSendCalls.push({
+            callId,
+            target,
+            ...(message ? { message } : {}),
+            status: "running",
           });
         }
         if (event.name !== "sleep_companion") {
@@ -1287,7 +1193,7 @@ export class VoiceCoordinator {
       } else {
         ws.data.activeToolCount = Math.max(0, ws.data.activeToolCount - 1);
         if (event.name === "send_to_agent") {
-          this.handleSendToAgentResult(ws, event);
+          this.handleSendToAgentResult(ws, event, true);
         }
         this.history?.append({
           type: "tool_call",
@@ -1300,8 +1206,6 @@ export class VoiceCoordinator {
       }
     } else if (event.type === "sleep_requested") {
       ws.data.sleepPending = true;
-      ws.data.pendingSend = null;
-      ws.data.activeProposal = null;
       if (ws.data.sleepTimer) clearTimeout(ws.data.sleepTimer);
       ws.data.sleepTimer = setTimeout(() => {
         if (ws.data.liveGen === gen && ws.data.sleepPending) {
@@ -1317,11 +1221,15 @@ export class VoiceCoordinator {
         if (ws.data.pendingReceiptItems.length > 0) {
           this.flushPendingReceipts(ws);
         }
-        const pending = ws.data.pendingSend;
-        ws.data.pendingSend = null;
-        if (pending && !pending.called && !ws.data.sleepPending) {
-          ws.data.activeProposal = null;
-          this.emitUnfulfilledPendingSendWarning(ws, pending);
+        const user = ws.data.currentTurnUserText.trim();
+        const assistant = ws.data.currentTurnAssistantText.trim();
+        const sendCalls = ws.data.currentTurnSendCalls.map((c) => ({ ...c }));
+        this.resetCurrentDiagTurn(ws);
+        if (user || assistant || sendCalls.length > 0) {
+          const turns: DiagTurnRecord[] = [...ws.data.recentLiveTurns.slice(-MAX_PREV_DIAG_TURNS), { user, assistant }];
+          ws.data.recentLiveTurns = turns.slice(-MAX_PREV_DIAG_TURNS);
+          const briefContext = ws.data.liveBriefContext.map((b) => ({ ...b }));
+          this.runUnsentDiag({ turns, sendCalls, briefContext });
         }
         if (ws.data.sleepPending) {
           // Brief grace period so final audio chunks finish playing on the client.
@@ -1337,7 +1245,7 @@ export class VoiceCoordinator {
       }
     } else if (event.type === "interrupted") {
       this.flushTranscripts(ws);
-      ws.data.pendingSend = null;
+      this.resetCurrentDiagTurn(ws);
       this.cancelIdleTimers(ws);
     } else if (event.type === "transcript") {
       if (event.role === "user") {
@@ -1469,6 +1377,7 @@ export class VoiceCoordinator {
       try {
         const sent = target.client.data.bridge!.announceBrief(brief);
         if (sent) {
+          this.recordLiveBriefContext(target.client, [brief]);
           this.history?.append({
             type: "brief_spoken",
             mode: "live",
@@ -1526,7 +1435,9 @@ export class VoiceCoordinator {
     if (trimmed) {
       this.flushTranscripts(ws);
       this.history?.append({ type: "user_transcript", text: trimmed, source: "text" });
-      this.onUserUtterance(ws, trimmed);
+      ws.data.currentTurnUserText = ws.data.currentTurnUserText
+        ? `${ws.data.currentTurnUserText}\n${trimmed}`
+        : trimmed;
     }
     ws.data.bridge?.sendText(text);
   }
@@ -1562,6 +1473,8 @@ export function createServerApp(config: WhistleConfig, deps?: { herdr?: AgentRun
     createBridge: ai ? (emit, options) => new LiveBridge(ai, config, herdr, emit, options) : null,
     synthesizeSpeech: ai ? (text) => synthesizeBriefSpeech(ai, config, text) : null,
     mergeBriefs: ai ? (briefs) => mergeBriefsForSpeech(ai, config, briefs) : null,
+    diagnoseUnsent: ai && config.diagUnsent ? (input) => diagnoseUnsentTurn(ai, config, input) : null,
+    diagModel: config.summaryModel,
     history,
   });
   let lastHerdrError: string | undefined;

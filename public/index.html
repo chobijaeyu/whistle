@@ -1314,6 +1314,7 @@
     let activeReceiptItem = null;
     const failedFallbackReceipts = new Map();
     let deferredSpeakBriefs = [];
+    let pendingPostReceiptListen = null;
     let deferredModelAudio = [];
     let modelTurnSpeaking = false;
     let modelSpeechIdleTimer = null;
@@ -1901,6 +1902,7 @@
     function stopBriefTts(drainReceipts = true, clearDeferred = true) {
       briefTtsToken += 1;
       deferredListenSpeakId = null;
+      pendingPostReceiptListen = null;
       if (clearDeferred) {
         deferredSpeakBriefs = [];
       }
@@ -2112,8 +2114,22 @@
         }
         if (drainReceiptQueue()) return;
         if (deferredSpeakBriefs.length > 0 && state.callPhase === "standby" && !state.briefSpeaking) {
+          pendingPostReceiptListen = null;
           const briefMsg = deferredSpeakBriefs.shift();
           if (briefMsg) handleSpeakBrief(briefMsg);
+          return;
+        }
+        if (pendingPostReceiptListen && state.callPhase === "standby" && !state.briefSpeaking) {
+          const pendingListen = pendingPostReceiptListen;
+          pendingPostReceiptListen = null;
+          if (pendingListen.token === briefTtsToken) {
+            if (!pendingListen.needsIdle || pendingListen.idleReceived) {
+              void startBriefListenWindow(pendingListen.token, pendingListen.listenWindowMs);
+            } else {
+              deferredListenSpeakId = pendingListen.speakId;
+              deferredListenWindowMs = pendingListen.listenWindowMs;
+            }
+          }
         }
       });
       return true;
@@ -2148,7 +2164,7 @@
 
     function handleSendReceiptAudio(msg) {
       if (typeof msg.receiptId !== "number") return;
-      const item = receiptQueue.find((q) => q.receiptId === msg.receiptId && q.pending);
+      const item = receiptQueue.find((q) => q.receiptId === msg.receiptId && (q.pending || q.awaitingServerAudio));
       if (item) {
         if (item.fallbackTimer) {
           clearTimeout(item.fallbackTimer);
@@ -2261,7 +2277,16 @@
         if (speakId !== null) {
           wsSend({ type: "brief_tts_done", speakId });
         }
-        if (drainReceiptQueue()) return;
+        if (drainReceiptQueue()) {
+          pendingPostReceiptListen = {
+            token,
+            speakId,
+            listenWindowMs,
+            needsIdle: speakId !== null && state.pendingBriefs > 0,
+            idleReceived: false,
+          };
+          return;
+        }
         if (deferredSpeakBriefs.length > 0 && state.callPhase === "standby") {
           const nextBrief = deferredSpeakBriefs.shift();
           if (nextBrief) {
@@ -2678,11 +2703,14 @@
         } else if (msg.type === "speak_brief") {
           handleSpeakBrief(msg);
         } else if (msg.type === "brief_tts_idle") {
-          if (
+          if (pendingPostReceiptListen && msg.speakId === pendingPostReceiptListen.speakId) {
+            pendingPostReceiptListen.idleReceived = true;
+          } else if (
             deferredListenSpeakId !== null &&
             msg.speakId === deferredListenSpeakId &&
             state.callPhase === "standby" &&
             !state.briefSpeaking &&
+            !state.receiptSpeaking &&
             !state.briefListening
           ) {
             const winMs = deferredListenWindowMs;
@@ -2767,9 +2795,6 @@
           handleSendReceiptAudio(msg);
         } else if (msg.type === "warning") {
           appendWarning(msg.message);
-          if (msg.spokenText || msg.audio) {
-            enqueueReceiptSpeech(msg.spokenText || "", msg.audio || null);
-          }
         } else if (msg.type === "error") {
           appendError(msg.message);
           if (state.callPhase === "connecting") {
