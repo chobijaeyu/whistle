@@ -119,6 +119,8 @@ describe("synthesizeGeminiTts", () => {
       geminiApiBase: "https://generativelanguage.googleapis.com",
       ttsModel: "gemini-3.8-flash-tts",
       ttsVoice: "Kore",
+      ttsStyle: "",
+      ttsLanguage: "cmn-CN",
     };
 
     // 1. Raw PCM gets wrapped into RIFF/WAVE.
@@ -141,6 +143,7 @@ describe("synthesizeGeminiTts", () => {
       generationConfig: {
         responseModalities: ["AUDIO"],
         speechConfig: {
+          languageCode: "cmn-CN",
           voiceConfig: {
             prebuiltVoiceConfig: { voiceName: "Kore" },
           },
@@ -184,6 +187,8 @@ describe("synthesizeGeminiTts", () => {
         geminiApiBase: "https://generativelanguage.googleapis.com",
         ttsModel: "gemini-3.8-flash-tts",
         ttsVoice: "Kore",
+        ttsStyle: "",
+        ttsLanguage: "cmn-CN",
       },
       "测试一下语音统计。",
       { fetchImpl: fakeFetch },
@@ -209,6 +214,8 @@ describe("synthesizeGeminiTts", () => {
           geminiApiBase: "https://generativelanguage.googleapis.com",
           ttsModel: "gemini-3.8-flash-tts",
           ttsVoice: "Kore",
+          ttsStyle: "",
+          ttsLanguage: "cmn-CN",
         },
         "测试",
         { fetchImpl: failingFetch },
@@ -222,6 +229,8 @@ describe("synthesizeGeminiTts", () => {
           geminiApiBase: "https://generativelanguage.googleapis.com",
           ttsModel: "gemini-3.8-flash-tts",
           ttsVoice: "Kore",
+          ttsStyle: "",
+          ttsLanguage: "cmn-CN",
         },
         "测试",
       ),

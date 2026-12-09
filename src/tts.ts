@@ -242,7 +242,7 @@ interface GeminiGenerateContentResponse {
  * returning the WAV buffer alongside exact audio duration (seconds) and Gemini `usageMetadata`.
  */
 export async function synthesizeGeminiTtsDetailed(
-  config: Pick<WhistleConfig, "geminiApiKey" | "geminiApiBase" | "ttsModel" | "ttsVoice">,
+  config: Pick<WhistleConfig, "geminiApiKey" | "geminiApiBase" | "ttsModel" | "ttsVoice" | "ttsStyle" | "ttsLanguage">,
   text: string,
   options: GeminiTtsOptions = {},
 ): Promise<TtsSynthesisResult> {
@@ -265,10 +265,11 @@ export async function synthesizeGeminiTtsDetailed(
       "x-goog-api-key": config.geminiApiKey,
     },
     body: JSON.stringify({
-      contents: [{ parts: [{ text: cleaned }] }],
+      contents: [{ parts: [{ text: config.ttsStyle + cleaned }] }],
       generationConfig: {
         responseModalities: ["AUDIO"],
         speechConfig: {
+          languageCode: config.ttsLanguage,
           voiceConfig: {
             prebuiltVoiceConfig: {
               voiceName: config.ttsVoice,
@@ -305,7 +306,7 @@ export async function synthesizeGeminiTtsDetailed(
 }
 
 export async function synthesizeGeminiTts(
-  config: Pick<WhistleConfig, "geminiApiKey" | "geminiApiBase" | "ttsModel" | "ttsVoice">,
+  config: Pick<WhistleConfig, "geminiApiKey" | "geminiApiBase" | "ttsModel" | "ttsVoice" | "ttsStyle" | "ttsLanguage">,
   text: string,
   options: GeminiTtsOptions = {},
 ): Promise<Uint8Array> {

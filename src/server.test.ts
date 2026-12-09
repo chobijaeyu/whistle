@@ -209,7 +209,7 @@ describe("HTTP control server, status UI, mute, dedupe, and usage logging", () =
         expect(logB.claude.usage?.output_tokens).toBe(200);
         expect(logB.claude.cost_usd).toBeCloseTo(0.004, 6);
         expect(logB.tts.model).toBe("gemini-3.8-flash-tts");
-        expect(logB.tts.voice).toBe("Kore");
+        expect(logB.tts.voice).toBe("Leda");
         expect(logB.tts.sentences.length).toBe(1);
         expect(logB.tts.total_audio_sec).toBe(0.5);
         expect(logB.tts.cost_usd).toBeCloseTo(0.00181, 6);
