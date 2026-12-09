@@ -215,7 +215,7 @@ export function loadConfig(
     summaryModel: text(env["WHISTLE_SUMMARY_MODEL"]) ?? "claude-sonnet-5-5",
     ttsModel: text(env["WHISTLE_TTS_MODEL"]) ?? "gemini-3.8-flash-tts",
     ttsVoice: text(env["WHISTLE_TTS_VOICE"]) ?? "Leda",
-    ttsStyle: text(env["WHISTLE_TTS_STYLE"]) ?? "用中国大陆标准普通话朗读，像一位亲近的朋友在耳边说话：声音温暖、柔和、略带一点气声，轻松自然，带一点笑意，语速比平常稍快：",
+    ttsStyle: text(env["WHISTLE_TTS_STYLE"]) ?? "用中国大陆标准普通话朗读，像一位亲近的朋友在耳边说话：声音温暖、柔和、略带一点气声，轻松自然，带一点笑意，语速比平常稍快。",
     ttsLanguage: text(env["WHISTLE_TTS_LANGUAGE"]) ?? "cmn-CN",
     geminiApiBase: (text(env["WHISTLE_GEMINI_API_BASE"]) ?? "https://generativelanguage.googleapis.com").replace(
       /\/+$/,
