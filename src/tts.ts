@@ -265,7 +265,7 @@ export async function synthesizeGeminiTtsDetailed(
       "x-goog-api-key": config.geminiApiKey,
     },
     body: JSON.stringify({
-      contents: [{ parts: [{ text: config.ttsStyle ? `### 导演说明\n${config.ttsStyle}\n\n### 只朗读下面这段文字\n${cleaned}` : cleaned }] }],
+      contents: [{ parts: [config.ttsStyle ? { text: cleaned, speechMetadata: { style: config.ttsStyle } } : { text: cleaned }] }],
       generationConfig: {
         responseModalities: ["AUDIO"],
         speechConfig: {
