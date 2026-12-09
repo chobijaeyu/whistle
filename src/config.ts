@@ -215,7 +215,7 @@ export function loadConfig(
     summaryModel: text(env["WHISTLE_SUMMARY_MODEL"]) ?? "claude-sonnet-5-5",
     ttsModel: text(env["WHISTLE_TTS_MODEL"]) ?? "gemini-3.8-flash-tts",
     ttsVoice: text(env["WHISTLE_TTS_VOICE"]) ?? "Leda",
-    ttsStyle: text(env["WHISTLE_TTS_STYLE"]) ?? "Mainland China standard Mandarin accent (Putonghua), calm and steady tone, matter-of-fact colleague briefing style, natural pacing, not theatrical",
+    ttsStyle: text(env["WHISTLE_TTS_STYLE"]) ?? "Mainland China standard Mandarin (Putonghua). Neutral, flat, even delivery like reading a plain status update aloud. Minimal pitch variation, no emphasis on individual words, no emotion, no excitement, no dramatic pauses, not theatrical. Steady, slightly brisk pace.",
     ttsLanguage: text(env["WHISTLE_TTS_LANGUAGE"]) ?? "cmn-CN",
     geminiApiBase: (text(env["WHISTLE_GEMINI_API_BASE"]) ?? "https://generativelanguage.googleapis.com").replace(
       /\/+$/,
