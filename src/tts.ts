@@ -1,4 +1,4 @@
-import type { WhistleConfig } from "./config.ts";
+import type { GeminiUsageMetadata, WhistleConfig } from "./config.ts";
 
 export const DEFAULT_PCM_SAMPLE_RATE = 24000;
 export const DEFAULT_PCM_CHANNELS = 1;
@@ -78,6 +78,44 @@ export function ensureWavBuffer(raw: Uint8Array, sampleRate = DEFAULT_PCM_SAMPLE
   return wrapPcmAsWav(raw, sampleRate, DEFAULT_PCM_CHANNELS, DEFAULT_PCM_BITS_PER_SAMPLE);
 }
 
+/**
+ * Computes exact audio duration in seconds from a RIFF/WAVE buffer by reading
+ * the `fmt ` chunk byteRate and `data` chunk size (falling back to 24kHz 16-bit mono if needed).
+ */
+export function computeWavDurationSec(wav: Uint8Array): number {
+  const defaultByteRate = DEFAULT_PCM_SAMPLE_RATE * DEFAULT_PCM_CHANNELS * (DEFAULT_PCM_BITS_PER_SAMPLE / 8);
+  if (!hasRiffHeader(wav) || wav.byteLength < 12) {
+    return Number((wav.byteLength / defaultByteRate).toFixed(3));
+  }
+
+  const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+  let byteRate = 0;
+  let dataSize: number | null = null;
+  let offset = 12;
+
+  while (offset + 8 <= wav.byteLength) {
+    const id = String.fromCharCode(wav[offset]!, wav[offset + 1]!, wav[offset + 2]!, wav[offset + 3]!);
+    const chunkSize = view.getUint32(offset + 4, true);
+    const bodyStart = offset + 8;
+
+    if (id === "fmt " && bodyStart + 12 <= wav.byteLength) {
+      byteRate = view.getUint32(bodyStart + 8, true);
+    } else if (id === "data") {
+      dataSize = Math.min(chunkSize, Math.max(0, wav.byteLength - bodyStart));
+      break;
+    }
+
+    // RIFF chunks are word-aligned (padded to even byte boundary).
+    const nextOffset = bodyStart + chunkSize + (chunkSize % 2);
+    if (nextOffset <= offset) break;
+    offset = nextOffset;
+  }
+
+  const effectiveByteRate = byteRate > 0 ? byteRate : defaultByteRate;
+  const effectiveDataSize = dataSize !== null ? dataSize : Math.max(0, wav.byteLength - 44);
+  return Number((effectiveDataSize / effectiveByteRate).toFixed(3));
+}
+
 const CLOSING_PUNCT = new Set(["”", "’", "」", "』", "）", ")", "】", "]", '"', "'"]);
 const HARD_BREAK_PUNCT = new Set(["。", "！", "？", "；", "!", "?"]);
 
@@ -86,7 +124,6 @@ function splitLongClause(sentence: string, maxChars: number): string[] {
   const parts: string[] = [];
   let rest = sentence;
   while (rest.length > maxChars) {
-    // Prefer a comma/pause break between 40% and maxChars.
     const minCut = Math.floor(maxChars * 0.4);
     let cutIdx = -1;
     for (let i = Math.min(maxChars, rest.length - 1); i >= minCut; i--) {
@@ -139,7 +176,6 @@ export function splitSentences(text: string, maxSentenceChars = 90): string[] {
       (i + 1 >= normalized.length || /\s/.test(normalized[i + 1]!) || CLOSING_PUNCT.has(normalized[i + 1]!));
 
     if (HARD_BREAK_PUNCT.has(ch) || isAsciiPeriodBreak) {
-      // Absorb trailing closing quotes/brackets or repeated punctuation (e.g. "？！", "。”").
       while (
         i + 1 < normalized.length &&
         (CLOSING_PUNCT.has(normalized[i + 1]!) || HARD_BREAK_PUNCT.has(normalized[i + 1]!))
@@ -154,7 +190,6 @@ export function splitSentences(text: string, maxSentenceChars = 90): string[] {
 
   const split = rawSentences.flatMap((s) => splitLongClause(s, maxSentenceChars));
 
-  // Merge tiny trailing fragments (<= 3 visible chars) into the preceding sentence.
   const merged: string[] = [];
   for (const piece of split) {
     const visibleLen = piece.replace(/\s+/g, "").length;
@@ -168,7 +203,16 @@ export function splitSentences(text: string, maxSentenceChars = 90): string[] {
   return merged;
 }
 
-export type TtsSynthesizer = (text: string, signal?: AbortSignal) => Promise<Uint8Array>;
+export interface TtsSynthesisResult {
+  wav: Uint8Array;
+  audioSec: number;
+  usageMetadata: GeminiUsageMetadata | null;
+}
+
+export type TtsSynthesizer = (
+  text: string,
+  signal?: AbortSignal,
+) => Promise<Uint8Array | TtsSynthesisResult>;
 
 export interface GeminiTtsOptions {
   signal?: AbortSignal;
@@ -186,6 +230,7 @@ interface GeminiGenerateContentResponse {
       }>;
     };
   }>;
+  usageMetadata?: GeminiUsageMetadata;
   error?: {
     message?: string;
     code?: number;
@@ -194,13 +239,13 @@ interface GeminiGenerateContentResponse {
 
 /**
  * Calls Gemini REST `generateContent` (`gemini-3.8-flash-tts`) with AUDIO modality and Kore voice,
- * returning a ready-to-play WAV buffer (either direct RIFF passthrough or 24kHz 16-bit mono PCM wrapped in WAV).
+ * returning the WAV buffer alongside exact audio duration (seconds) and Gemini `usageMetadata`.
  */
-export async function synthesizeGeminiTts(
+export async function synthesizeGeminiTtsDetailed(
   config: Pick<WhistleConfig, "geminiApiKey" | "geminiApiBase" | "ttsModel" | "ttsVoice">,
   text: string,
   options: GeminiTtsOptions = {},
-): Promise<Uint8Array> {
+): Promise<TtsSynthesisResult> {
   const cleaned = text.trim();
   if (!cleaned) {
     throw new Error("TTS text is empty");
@@ -247,9 +292,23 @@ export async function synthesizeGeminiTts(
     if (b64) {
       const raw = new Uint8Array(Buffer.from(b64, "base64"));
       if (raw.byteLength === 0) continue;
-      return ensureWavBuffer(raw);
+      const wav = ensureWavBuffer(raw);
+      return {
+        wav,
+        audioSec: computeWavDurationSec(wav),
+        usageMetadata: payload.usageMetadata ?? null,
+      };
     }
   }
 
   throw new Error("Gemini TTS response did not contain inlineData audio");
+}
+
+export async function synthesizeGeminiTts(
+  config: Pick<WhistleConfig, "geminiApiKey" | "geminiApiBase" | "ttsModel" | "ttsVoice">,
+  text: string,
+  options: GeminiTtsOptions = {},
+): Promise<Uint8Array> {
+  const result = await synthesizeGeminiTtsDetailed(config, text, options);
+  return result.wav;
 }

@@ -1,8 +1,9 @@
 import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { GeminiUsageMetadata } from "./config.ts";
 import type { BriefStatus } from "./history.ts";
-import { splitSentences, type TtsSynthesizer } from "./tts.ts";
+import { computeWavDurationSec, splitSentences, type TtsSynthesisResult, type TtsSynthesizer } from "./tts.ts";
 
 export type PlaybackKind = "short" | "detail" | "repeat";
 
@@ -28,12 +29,20 @@ export interface PlaybackSnapshot {
 
 export type AudioPlayer = (wav: Uint8Array, signal: AbortSignal) => Promise<void>;
 
+export interface SentenceTtsMetric {
+  index: number;
+  chars: number;
+  audioSec: number;
+  usageMetadata: GeminiUsageMetadata | null;
+}
+
 export interface PlaybackQueueEvents {
   onStart?: (item: PlaybackItem) => void;
+  onSentenceSynthesized?: (item: PlaybackItem, metric: SentenceTtsMetric) => void;
   onFirstAudio?: (item: PlaybackItem, firstAudioMs: number) => void;
   onFinish?: (item: PlaybackItem) => void;
   onError?: (item: PlaybackItem, error: Error) => void;
-  onStop?: (stoppedItem: PlaybackItem | null, clearedCount: number) => void;
+  onStop?: (stoppedItem: PlaybackItem | null, clearedCount: number, clearedItems: PlaybackItem[]) => void;
 }
 
 let tempAudioSeq = 0;
@@ -152,13 +161,14 @@ export class PlaybackQueue {
 
   stop(): { stopped: boolean; cleared: number } {
     const stoppedItem = this.active;
-    const cleared = this.queue.splice(0, this.queue.length).length;
+    const clearedItems = this.queue.splice(0, this.queue.length);
+    const cleared = clearedItems.length;
     const controller = this.activeController;
     const stopped = Boolean(stoppedItem || controller);
     if (controller && !controller.signal.aborted) {
       controller.abort();
     }
-    this.events.onStop?.(stoppedItem, cleared);
+    this.events.onStop?.(stoppedItem, cleared, clearedItems);
     return { stopped, cleared };
   }
 
@@ -225,20 +235,38 @@ export class PlaybackQueue {
     const startedAt = this.now();
     let firstAudioEmitted = false;
 
-    const startSynth = (sentence: string): Promise<Uint8Array> => {
-      const p = this.synthesize(sentence, signal);
+    const normalizeSynth = (res: Uint8Array | TtsSynthesisResult): TtsSynthesisResult => {
+      if (res instanceof Uint8Array) {
+        return {
+          wav: res,
+          audioSec: computeWavDurationSec(res),
+          usageMetadata: null,
+        };
+      }
+      return res;
+    };
+
+    const startSynth = (sentence: string): Promise<TtsSynthesisResult> => {
+      const p = this.synthesize(sentence, signal).then(normalizeSynth);
       // Prevent unhandled rejection if aborted while playing the previous sentence.
       void p.catch(() => {});
       return p;
     };
 
-    let nextAudioPromise: Promise<Uint8Array> | null = startSynth(sentences[0]!);
+    let nextAudioPromise: Promise<TtsSynthesisResult> | null = startSynth(sentences[0]!);
 
     for (let i = 0; i < sentences.length; i++) {
       if (signal.aborted || !nextAudioPromise) break;
 
-      const wav = await nextAudioPromise;
+      const synth = await nextAudioPromise;
       if (signal.aborted) break;
+
+      this.events.onSentenceSynthesized?.(item, {
+        index: i,
+        chars: sentences[i]!.length,
+        audioSec: synth.audioSec,
+        usageMetadata: synth.usageMetadata,
+      });
 
       // Kick off synthesis of sentence i+1 in parallel BEFORE awaiting playback of sentence i.
       nextAudioPromise = i + 1 < sentences.length ? startSynth(sentences[i + 1]!) : null;
@@ -248,7 +276,7 @@ export class PlaybackQueue {
         this.events.onFirstAudio?.(item, Math.max(0, this.now() - startedAt));
       }
 
-      await this.playAudio(wav, signal);
+      await this.playAudio(synth.wav, signal);
     }
   }
 }

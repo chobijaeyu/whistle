@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
   DEFAULT_PCM_SAMPLE_RATE,
+  computeWavDurationSec,
   ensureWavBuffer,
   hasRiffHeader,
   splitSentences,
   synthesizeGeminiTts,
+  synthesizeGeminiTtsDetailed,
   wrapPcmAsWav,
 } from "./tts.ts";
 
@@ -43,6 +45,12 @@ describe("WAV header detection and PCM wrapping", () => {
     // Custom sample rate check.
     const wav16k = wrapPcmAsWav(pcm, 16000);
     expect(new DataView(wav16k.buffer).getUint32(24, true)).toBe(16000);
+
+    // 48,000 bytes at 24kHz 16-bit mono = exactly 1.000s.
+    const oneSecWav = wrapPcmAsWav(new Uint8Array(48000));
+    expect(computeWavDurationSec(oneSecWav)).toBe(1);
+    const halfSecWav = wrapPcmAsWav(new Uint8Array(24000));
+    expect(computeWavDurationSec(halfSecWav)).toBe(0.5);
   });
 });
 
@@ -145,6 +153,51 @@ describe("synthesizeGeminiTts", () => {
     const wavDirect = await synthesizeGeminiTts(cfg, "第二句。", { fetchImpl: fakeFetch });
     expect(wavDirect.byteLength).toBe(existingWav.byteLength);
     expect(hasRiffHeader(wavDirect)).toBe(true);
+  });
+
+  test("synthesizeGeminiTtsDetailed returns wav, audioSec, and Gemini usageMetadata", async () => {
+    const pcmHalfSec = new Uint8Array(24000); // 0.5s at 24kHz 16-bit mono
+    const fakeFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: Buffer.from(pcmHalfSec).toString("base64") } }],
+              },
+            },
+          ],
+          usageMetadata: {
+            promptTokenCount: 24,
+            candidatesTokenCount: 410,
+            totalTokenCount: 434,
+            promptTokensDetails: [{ modality: "TEXT", tokenCount: 24 }],
+            candidatesTokensDetails: [{ modality: "AUDIO", tokenCount: 410 }],
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as unknown as typeof fetch;
+
+    const result = await synthesizeGeminiTtsDetailed(
+      {
+        geminiApiKey: "fake-key",
+        geminiApiBase: "https://generativelanguage.googleapis.com",
+        ttsModel: "gemini-3.8-flash-tts",
+        ttsVoice: "Kore",
+      },
+      "测试一下语音统计。",
+      { fetchImpl: fakeFetch },
+    );
+
+    expect(hasRiffHeader(result.wav)).toBe(true);
+    expect(result.audioSec).toBe(0.5);
+    expect(result.usageMetadata).toEqual({
+      promptTokenCount: 24,
+      candidatesTokenCount: 410,
+      totalTokenCount: 434,
+      promptTokensDetails: [{ modality: "TEXT", tokenCount: 24 }],
+      candidatesTokensDetails: [{ modality: "AUDIO", tokenCount: 410 }],
+    });
   });
 
   test("throws clean error on HTTP failure or missing API key", async () => {
