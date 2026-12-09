@@ -34,6 +34,7 @@ export interface AgentReadyEvent {
 export interface HerdrListeners {
   onConnectionChange?: (connected: boolean, error?: string) => void;
   onAgentsChange?: (agents: HerdrAgent[]) => void;
+  onAgentWorking?: (agent: HerdrAgent) => void;
   onAgentReady?: (event: AgentReadyEvent) => void;
 }
 

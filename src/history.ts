@@ -1,88 +1,29 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { AgentBrief } from "./summarizer.ts";
+
+export type BriefStatus = "done" | "blocked" | "decision";
 
 export type HistoryEventPayload =
-  | { type: "user_transcript"; text: string; source: "voice" | "text" }
-  | { type: "assistant_transcript"; text: string }
   | {
       type: "brief";
+      id: string;
       paneId: string;
       label: string;
-      status: AgentBrief["status"];
-      headline: string;
-      spoken: string;
-      decision: string | null;
-      backgroundTasks?: string[];
+      status: BriefStatus;
+      shortText: string;
+      detailText?: string;
       model: string;
-      briefTimestamp: number;
+      shortMs?: number;
+      detailMs?: number;
     }
   | {
-      type: "brief_spoken";
-      speakId?: number;
-      mode: "tts" | "live";
-      paneIds: string[];
-      labels: string[];
-      spokenText: string;
-      ttsEngine?: "gemini" | "browser_fallback";
-    }
-  | {
-      type: "tool_call";
-      name: string;
-      args: Record<string, unknown>;
-      status: "done" | "error";
-      summary?: string;
-      result?: Record<string, unknown>;
-    }
-  | {
-      type: "send_receipt";
-      receiptId: number;
-      items: Array<{
-        callId: string;
-        target: string;
-        paneId?: string;
-        label: string;
-        message?: string;
-        ok: boolean;
-        reason?: string;
-      }>;
-      spokenText: string;
-      ttsEngine?: "gemini" | "browser_fallback";
-    }
-  | {
-      type: "send_receipt_audio";
-      receiptId: number;
-      ttsEngine: "gemini" | "browser_fallback";
-    }
-  | {
-      type: "diag_unsent";
-      model: string;
-      inputSummary: {
-        turns: Array<{ user: string; assistant: string }>;
-        sendCalls: Array<{
-          callId: string;
-          target: string;
-          paneId?: string;
-          label?: string;
-          message?: string;
-          status: "running" | "done" | "error";
-          ok?: boolean;
-          reason?: string;
-        }>;
-        briefContext: Array<{
-          paneId: string;
-          label: string;
-          status: AgentBrief["status"];
-          headline: string;
-          decision: string | null;
-        }>;
-      };
-      result: {
-        unsent: boolean;
-        target?: string;
-        what?: string;
-        reason: string;
-      };
+      type: "playback";
+      action: "start" | "finish" | "stop";
+      kind: "short" | "detail" | "repeat";
+      paneId?: string;
+      label?: string;
+      text?: string;
+      firstAudioMs?: number;
     }
   | {
       type: "warning";
@@ -127,7 +68,6 @@ function sanitizeValue(value: unknown, secrets: readonly string[], depth = 0): u
   }
   const out: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-    // Never persist raw audio blobs or inline binary payloads.
     if (key === "audio" || key === "inlineData") continue;
     out[key] = sanitizeValue(val, secrets, depth + 1);
   }

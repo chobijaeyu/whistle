@@ -4,14 +4,16 @@ import { startServer } from "./server.ts";
 const config = loadConfig();
 const { server, runtimeKind, stop } = startServer(config);
 
-console.log(`whistle listening on http://${server.hostname}:${server.port}`);
+console.log(`whistle voice-brief daemon listening on http://${server.hostname}:${server.port}`);
 console.log(`  runtime       : ${runtimeKind} (configured=${config.runtime})`);
-console.log(`  live model    : ${config.liveModel} (thinking=${config.liveThinking})`);
-console.log(`  summary model : ${config.summaryModel} (thinking=${config.summaryThinking})`);
-console.log(`  tts model     : ${config.ttsModel}`);
+console.log(`  summary model : ${config.summaryModel} (thinking=between_tools, effort=low)`);
+console.log(`  tts model     : ${config.ttsModel} (voice=${config.ttsVoice})`);
 console.log(`  history dir   : ${config.historyDir ?? "disabled"}`);
+if (!config.anthropicApiKey) {
+  console.warn("  WARNING: ANTHROPIC_API_KEY is empty — copy .env.example to .env and set your key.");
+}
 if (!config.geminiApiKey) {
-  console.warn("  WARNING: GEMINI_API_KEY is empty — copy .env.example to .env and add your key.");
+  console.warn("  WARNING: GEMINI_API_KEY is empty — copy .env.example to .env and set your key.");
 }
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

@@ -191,12 +191,14 @@ export function parseHcEventLine(line: string): ParsedHcEvent {
 
   const params = asRecord(obj["params"]);
   const data = asRecord(params?.["data"] ?? obj["data"]);
+  const method = asString(obj["method"]);
   const rawKind =
-    asString(obj["method"]) ??
-    asString(obj["event"]) ??
-    asString(obj["type"]) ??
+    (method && method.toLowerCase() !== "event" ? method : null) ??
     asString(params?.["type"]) ??
     asString(params?.["kind"]) ??
+    asString(obj["event"]) ??
+    asString(obj["type"]) ??
+    method ??
     "unknown";
   const kind = rawKind.toLowerCase();
   const isHeartbeat =
@@ -710,6 +712,9 @@ export class HerdrCoreClient implements AgentRuntime {
             `${agent.agent_status}(turn=${agent.completion_seq ?? "-"}${bgTag})` +
             `${reason ? ` => READY(${reason})` : ""}`,
         );
+      }
+      if (agent.agent_status === "working" && prev?.status !== "working") {
+        this.listeners.onAgentWorking?.(agent);
       }
       if (reason) {
         this.listeners.onAgentReady?.({ agent, reason });
