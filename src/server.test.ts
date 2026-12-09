@@ -304,6 +304,25 @@ describe("HTTP control server, status UI, mute, dedupe, and usage logging", () =
       expect(statusJson.agents.some((a) => a.spokenName === "alpha app")).toBe(true);
 
       for (const fn of releaseCallbacks) fn();
+
+      // 6. Microphone in use (meeting / dictation): auto-muted without touching the manual mute flag.
+      app.setMicBusy(true);
+      expect(app.isMicBusy()).toBe(true);
+      expect(app.isMuted()).toBe(false);
+      const statusBusy = (await (await app.handleFetch(new Request("http://127.0.0.1:7327/status"))).json()) as { micBusy: boolean };
+      expect(statusBusy.micBusy).toBe(true);
+      spokenSentences.length = 0;
+      const logCountBefore = loggedEvents.length;
+      runtime.outputs.set("t4v", "⏺ Alpha 第三轮也完成了。");
+      const recA3 = await app.handleAgentReady({ agent: { ...agentA, completion_seq: 3 }, reason: "done" });
+      expect(recA3).not.toBeNull();
+      await recA3?.detailPromise;
+      await Bun.sleep(10);
+      expect(spokenSentences.length).toBe(0);
+      const busyLog = loggedEvents[logCountBefore]!;
+      if (busyLog.type === "brief") expect(busyLog.muted).toBe(true);
+      app.setMicBusy(false);
+      expect(app.isMicBusy()).toBe(false)
     } finally {
       app.stop();
     }

@@ -442,6 +442,9 @@ export function renderStatusPageHtml(): string {
           const q = data.queueLength > 0 ? "（排队 " + data.queueLength + "）" : "";
           playBadge.textContent = "正在播报: " + (data.playing.label || data.playing.paneId) + q;
           playBadge.className = "pill ok";
+        } else if (data.micBusy) {
+          playBadge.textContent = "麦克风使用中，自动静音";
+          playBadge.className = "pill warn";
         } else if (isMuted) {
           playBadge.textContent = "静音模式（照常生成与记日志）";
           playBadge.className = "pill warn";

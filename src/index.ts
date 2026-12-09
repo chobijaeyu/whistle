@@ -1,5 +1,6 @@
 import { loadConfig, validateConfig } from "./config.ts";
 import { startServer } from "./server.ts";
+import { startMicWatch } from "./mic-watch.ts";
 
 const config = loadConfig();
 
@@ -10,7 +11,12 @@ try {
   process.exit(1);
 }
 
-const { server, runtimeKind, stop } = startServer(config);
+const { server, app, runtimeKind, stop: stopServer } = startServer(config);
+const stopMicWatch = startMicWatch((busy) => app.setMicBusy(busy));
+const stop = () => {
+  stopMicWatch();
+  stopServer();
+};
 
 console.log(`whistle voice-brief daemon listening on http://${server.hostname}:${server.port}`);
 console.log(`  status page   : http://${server.hostname}:${server.port}/`);

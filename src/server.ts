@@ -296,6 +296,8 @@ export interface VoiceBriefApp {
   readonly player: PlaybackQueue;
   isMuted(): boolean;
   setMuted(muted: boolean): { muted: boolean; stopped: boolean; cleared: number };
+  setMicBusy(busy: boolean): void;
+  isMicBusy(): boolean;
   handleFetch(req: Request): Promise<Response>;
   handleAgentReady(event: AgentReadyEvent): Promise<BriefRecord | null>;
   stop(): void;
@@ -346,6 +348,7 @@ export function createVoiceBriefApp(config: WhistleConfig, deps: VoiceBriefAppDe
   let briefSeq = 0;
   let replaySeq = 0;
   let muted = false;
+  let micBusy = false;
 
   const briefLogger: BriefLogger | null =
     deps.briefLogger !== undefined
@@ -609,7 +612,7 @@ export function createVoiceBriefApp(config: WhistleConfig, deps: VoiceBriefAppDe
 
       const shortRes = await handle.short;
       const id = `brief-${++briefSeq}`;
-      const isMutedNow = muted;
+      const isMutedNow = muted || micBusy;
 
       let record!: BriefRecord;
       const detailResultPromise = handle.detail.then((res) => {
@@ -730,6 +733,17 @@ export function createVoiceBriefApp(config: WhistleConfig, deps: VoiceBriefAppDe
     return { muted, stopped: false, cleared: 0 };
   };
 
+  const setMicBusy = (busy: boolean): void => {
+    if (busy === micBusy) return;
+    micBusy = busy;
+    if (busy) {
+      const stopRes = player.stop();
+      console.log(`[whistle] microphone in use: auto-muted (stopped=${stopRes.stopped}, cleared=${stopRes.cleared})`);
+    } else {
+      console.log("[whistle] microphone released: auto-mute off");
+    }
+  };
+
   const handleFetch = async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
@@ -764,6 +778,7 @@ export function createVoiceBriefApp(config: WhistleConfig, deps: VoiceBriefAppDe
         herdrConnected,
         herdrError,
         muted,
+        micBusy,
         playing,
         queueLength: queue.length,
         queue,
@@ -868,6 +883,8 @@ export function createVoiceBriefApp(config: WhistleConfig, deps: VoiceBriefAppDe
     player,
     isMuted: () => muted,
     setMuted,
+    setMicBusy,
+    isMicBusy: () => micBusy,
     handleFetch,
     handleAgentReady,
     stop,
