@@ -1,5 +1,5 @@
-import { rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { GeminiUsageMetadata } from "./config.ts";
 import type { BriefStatus } from "./history.ts";
@@ -54,6 +54,16 @@ export async function playWavWithAfplay(wav: Uint8Array, signal: AbortSignal): P
   if (signal.aborted) return;
   const filePath = join(tmpdir(), `whistle-tts-${process.pid}-${++tempAudioSeq}.wav`);
   writeFileSync(filePath, wav);
+  const keepDir = process.env["WHISTLE_AUDIO_DIR"] ?? join(homedir(), "Library/Logs/whistle/audio");
+  if (keepDir !== "off") {
+    try {
+      mkdirSync(keepDir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      writeFileSync(join(keepDir, `${stamp}-${tempAudioSeq}.wav`), wav);
+    } catch {
+      // keeping a copy is best-effort
+    }
+  }
 
   const proc = Bun.spawn(["afplay", filePath], {
     stdin: "ignore",
