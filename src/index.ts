@@ -1,17 +1,34 @@
-import { loadConfig } from "./config.ts";
+import { loadConfig, validateConfig } from "./config.ts";
 import { startServer } from "./server.ts";
+import { startMicWatch } from "./mic-watch.ts";
 
 const config = loadConfig();
-const { server, runtimeKind, stop } = startServer(config);
 
-console.log(`whistle listening on http://${server.hostname}:${server.port}`);
+try {
+  validateConfig(config);
+} catch (err) {
+  console.error(`[whistle] configuration error: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}
+
+const { server, app, runtimeKind, stop: stopServer } = startServer(config);
+const stopMicWatch = startMicWatch((busy) => app.setMicBusy(busy));
+const stop = () => {
+  stopMicWatch();
+  stopServer();
+};
+
+console.log(`whistle voice-brief daemon listening on http://${server.hostname}:${server.port}`);
+console.log(`  status page   : http://${server.hostname}:${server.port}/`);
 console.log(`  runtime       : ${runtimeKind} (configured=${config.runtime})`);
-console.log(`  live model    : ${config.liveModel} (thinking=${config.liveThinking})`);
-console.log(`  summary model : ${config.summaryModel} (thinking=${config.summaryThinking})`);
-console.log(`  tts model     : ${config.ttsModel}`);
-console.log(`  history dir   : ${config.historyDir ?? "disabled"}`);
+console.log(`  summary model : ${config.summaryModel} (thinking=between_tools, effort=low)`);
+console.log(`  tts model     : ${config.ttsModel} (voice=${config.ttsVoice})`);
+console.log(`  brief logs    : ${config.logDir ?? "disabled"}`);
+if (!config.anthropicApiKey) {
+  console.warn("  WARNING: ANTHROPIC_API_KEY is empty — copy .env.example to .env and set your key.");
+}
 if (!config.geminiApiKey) {
-  console.warn("  WARNING: GEMINI_API_KEY is empty — copy .env.example to .env and add your key.");
+  console.warn("  WARNING: GEMINI_API_KEY is empty — copy .env.example to .env and set your key.");
 }
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

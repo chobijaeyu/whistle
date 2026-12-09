@@ -1,88 +1,107 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { AgentBrief } from "./summarizer.ts";
+import type { GeminiUsageMetadata } from "./config.ts";
+import type { ClaudeUsage } from "./summarizer.ts";
+
+export type BriefStatus = "done" | "blocked" | "decision";
+export type BriefTier = "short" | "medium";
+
+export interface BriefTimings {
+  extractMs: number;
+  claudeShortMs: number;
+  claudeDetailMs: number;
+  ttsFirstMs: number | null;
+  firstAudioMs: number | null;
+}
+
+export interface ClaudeLogUsage {
+  model: string;
+  usage: ClaudeUsage | null;
+  cost_usd: number;
+}
+
+export interface TtsSentenceLog {
+  index: number;
+  chars: number;
+  audio_sec: number;
+  usageMetadata: GeminiUsageMetadata | null;
+  cost_usd: number;
+}
+
+export interface TtsLogUsage {
+  model: string;
+  voice: string;
+  sentences: TtsSentenceLog[];
+  total_audio_sec: number;
+  cost_usd: number;
+}
+
+export interface BriefLogPayload {
+  type: "brief";
+  id: string;
+  terminal: string;
+  spokenName: string;
+  status: BriefStatus;
+  tier: BriefTier;
+  extractedText: string;
+  shortText: string;
+  detailText: string;
+  timings: BriefTimings;
+  played: boolean;
+  interrupted: boolean;
+  muted: boolean;
+  model: string;
+  claude: ClaudeLogUsage;
+  tts: TtsLogUsage;
+  cost_usd: number;
+}
+
+export interface ReplayLogPayload {
+  type: "detail" | "repeat";
+  id: string;
+  briefId: string;
+  terminal: string;
+  spokenName: string;
+  status: BriefStatus;
+  text: string;
+  timings: {
+    ttsFirstMs: number | null;
+  };
+  played: boolean;
+  interrupted: boolean;
+  tts: TtsLogUsage;
+  cost_usd: number;
+}
+
+export type WhistleLogPayload = BriefLogPayload | ReplayLogPayload;
+export type WhistleLogEntry = WhistleLogPayload & { ts: string };
+export type BriefLogEntry = BriefLogPayload & { ts: string };
+
+export interface BriefLogger {
+  logBrief(entry: WhistleLogPayload): void;
+}
 
 export type HistoryEventPayload =
-  | { type: "user_transcript"; text: string; source: "voice" | "text" }
-  | { type: "assistant_transcript"; text: string }
   | {
       type: "brief";
+      id: string;
       paneId: string;
       label: string;
-      status: AgentBrief["status"];
-      headline: string;
-      spoken: string;
-      decision: string | null;
-      backgroundTasks?: string[];
+      status: BriefStatus;
+      shortText: string;
+      detailText?: string;
       model: string;
-      briefTimestamp: number;
+      shortMs?: number;
+      detailMs?: number;
     }
   | {
-      type: "brief_spoken";
-      speakId?: number;
-      mode: "tts" | "live";
-      paneIds: string[];
-      labels: string[];
-      spokenText: string;
-      ttsEngine?: "gemini" | "browser_fallback";
-    }
-  | {
-      type: "tool_call";
-      name: string;
-      args: Record<string, unknown>;
-      status: "done" | "error";
-      summary?: string;
-      result?: Record<string, unknown>;
-    }
-  | {
-      type: "send_receipt";
-      receiptId: number;
-      items: Array<{
-        callId: string;
-        target: string;
-        paneId?: string;
-        label: string;
-        message?: string;
-        ok: boolean;
-        reason?: string;
-      }>;
-      spokenText: string;
-      ttsEngine?: "gemini" | "browser_fallback";
-    }
-  | {
-      type: "send_receipt_audio";
-      receiptId: number;
-      ttsEngine: "gemini" | "browser_fallback";
-    }
-  | {
-      type: "diag_unsent";
-      model: string;
-      inputSummary: {
-        turns: Array<{ user: string; assistant: string }>;
-        sendCalls: Array<{
-          callId: string;
-          target: string;
-          paneId?: string;
-          label?: string;
-          message?: string;
-          status: "running" | "done" | "error";
-          ok?: boolean;
-          reason?: string;
-        }>;
-        briefContext: Array<{
-          paneId: string;
-          label: string;
-          status: AgentBrief["status"];
-          headline: string;
-          decision: string | null;
-        }>;
-      };
-      result: {
-        unsent: boolean;
-        target?: string;
-        what?: string;
-        reason: string;
-      };
+      type: "playback";
+      action: "start" | "finish" | "stop";
+      kind: "short" | "detail" | "repeat";
+      paneId?: string;
+      label?: string;
+      text?: string;
+      firstAudioMs?: number;
     }
   | {
       type: "warning";
@@ -108,6 +127,10 @@ export function historyFilePath(dir: string, date: Date = new Date()): string {
   return join(dir, `history-${formatLocalDate(date)}.jsonl`);
 }
 
+export function briefLogFilePath(dir: string, date: Date = new Date()): string {
+  return join(dir, `briefs-${formatLocalDate(date)}.jsonl`);
+}
+
 function redactString(value: string, secrets: readonly string[]): string {
   let out = value;
   for (const secret of secrets) {
@@ -127,7 +150,6 @@ function sanitizeValue(value: unknown, secrets: readonly string[], depth = 0): u
   }
   const out: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-    // Never persist raw audio blobs or inline binary payloads.
     if (key === "audio" || key === "inlineData") continue;
     out[key] = sanitizeValue(val, secrets, depth + 1);
   }
@@ -138,6 +160,44 @@ export interface JsonlHistoryLoggerOptions {
   dir: string;
   now?: () => Date;
   redactValues?: readonly string[];
+}
+
+export class BriefJsonlLogger implements BriefLogger {
+  private readonly dir: string;
+  private readonly now: () => Date;
+  private readonly secrets: readonly string[];
+  private dirReady = false;
+  private warnedError = false;
+
+  constructor(options: JsonlHistoryLoggerOptions) {
+    this.dir = options.dir;
+    this.now = options.now ?? (() => new Date());
+    this.secrets = (options.redactValues ?? []).filter((s) => typeof s === "string" && s.length >= 4);
+  }
+
+  logBrief(entry: WhistleLogPayload): void {
+    try {
+      if (!this.dirReady) {
+        mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+        this.dirReady = true;
+      }
+      const date = this.now();
+      const record: WhistleLogEntry = {
+        ts: date.toISOString(),
+        ...(sanitizeValue(entry, this.secrets) as WhistleLogPayload),
+      };
+      const filePath = briefLogFilePath(this.dir, date);
+      appendFileSync(filePath, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
+    } catch (err) {
+      if (!this.warnedError) {
+        this.warnedError = true;
+        console.warn(
+          `[whistle:log] failed to append brief log in ${this.dir}:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+  }
 }
 
 export class JsonlHistoryLogger implements HistoryWriter {

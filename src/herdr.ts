@@ -34,6 +34,7 @@ export interface AgentReadyEvent {
 export interface HerdrListeners {
   onConnectionChange?: (connected: boolean, error?: string) => void;
   onAgentsChange?: (agents: HerdrAgent[]) => void;
+  onAgentWorking?: (agent: HerdrAgent) => void;
   onAgentReady?: (event: AgentReadyEvent) => void;
 }
 
@@ -43,6 +44,7 @@ export interface AgentRuntime {
   getCachedAgents(): HerdrAgent[];
   getAgent(paneOrTarget: string): HerdrAgent | undefined;
   listAgents(): Promise<HerdrAgent[]>;
+  getTerminalDetail?(paneId: string): Promise<HerdrAgent | null>;
   readAgent(target: string, lines?: number): Promise<string>;
   promptAgent(target: string, text: string): Promise<HerdrAgent | null>;
   start(listeners: HerdrListeners): void;
@@ -294,6 +296,52 @@ export function extractOvisWorkspace(labels: Record<string, unknown> | null | un
 
 export function agentWorkspaceName(agent: Pick<HerdrAgent, "cwd" | "labels">): string | null {
   return dirNameFromPath(agent.cwd) ?? extractOvisWorkspace(agent.labels);
+}
+
+export function extractWhistleName(labels: Record<string, unknown> | null | undefined): string | null {
+  if (!labels || typeof labels !== "object" || Array.isArray(labels)) return null;
+  const direct = labels["whistle.name"];
+  if (typeof direct === "string" && direct.trim()) {
+    return direct.trim();
+  }
+  const nested = labels["whistle"];
+  if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+    const name = (nested as Record<string, unknown>)["name"];
+    if (typeof name === "string" && name.trim()) {
+      return name.trim();
+    }
+  }
+  return null;
+}
+
+/**
+ * Normalizes a raw directory or workspace identifier into a TTS-friendly spoken phrase
+ * (e.g. "daily-work" -> "daily work", "personal_context_server" -> "personal context server").
+ */
+export function normalizeSpokenName(raw: string): string {
+  return raw
+    .replace(/[-_./]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Returns a human-friendly spoken name for TTS and UI display:
+ *   1. `labels["whistle.name"]` (or nested `labels.whistle.name`) if set,
+ *   2. normalized workspace/directory name (hyphens/underscores -> spaces, preserving English words),
+ *   3. normalized agent kind (e.g. "Claude", "Codex") — never raw terminal addresses.
+ */
+export function spokenAgentName(
+  agent: Pick<HerdrAgent, "agent" | "display_agent" | "cwd" | "labels">,
+): string {
+  const explicit = extractWhistleName(agent.labels);
+  if (explicit) return explicit;
+  const ws = agentWorkspaceName(agent);
+  if (ws) {
+    const normalized = normalizeSpokenName(ws);
+    if (normalized) return normalized;
+  }
+  return formatAgentKind(agent.display_agent ?? agent.agent);
 }
 
 export function agentLabel(

@@ -3,11 +3,14 @@ import {
   AgentStateTracker,
   agentLabel,
   extractOvisWorkspace,
+  extractWhistleName,
   filterAgentTerminals,
   formatAgentKind,
   isAgentTerminal,
   matchAgent,
+  normalizeSpokenName,
   resolveAgentTarget,
+  spokenAgentName,
   type HerdrAgent,
 } from "./herdr.ts";
 
@@ -218,5 +221,36 @@ describe("agentLabel and naming without terminal title", () => {
     expect(resolveAgentTarget(agents, "t2q")).toEqual({ kind: "not_found" });
     expect(resolveAgentTarget(agents, "unknown")).toEqual({ kind: "not_found" });
     expect(resolveAgentTarget(agents, "   ")).toEqual({ kind: "not_found" });
+  });
+
+  test("spokenAgentName prefers whistle.name label and normalizes hyphenated directory names", () => {
+    expect(extractWhistleName({ "whistle.name": "日常协调" })).toBe("日常协调");
+    expect(extractWhistleName({ whistle: { name: "前端原型" } })).toBe("前端原型");
+    expect(normalizeSpokenName("daily-work")).toBe("daily work");
+    expect(normalizeSpokenName("personal_context_server")).toBe("personal context server");
+
+    const labeled = makeAgent({
+      pane_id: "t4n",
+      cwd: "/Users/yu/bravestudio/daily-work",
+      labels: { "whistle.name": "日常协调" },
+    });
+    expect(spokenAgentName(labeled)).toBe("日常协调");
+
+    const normalized = makeAgent({
+      pane_id: "t4n",
+      cwd: "/Users/yu/bravestudio/daily-work",
+      labels: null,
+    });
+    expect(spokenAgentName(normalized)).toBe("daily work");
+
+    const noCwd = makeAgent({
+      pane_id: "t4x",
+      agent: "claude-code",
+      display_agent: "claude-code",
+      cwd: null,
+      labels: null,
+    });
+    expect(spokenAgentName(noCwd)).toBe("Claude");
+    expect(spokenAgentName(noCwd)).not.toContain("t4x");
   });
 });

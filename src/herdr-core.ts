@@ -191,12 +191,14 @@ export function parseHcEventLine(line: string): ParsedHcEvent {
 
   const params = asRecord(obj["params"]);
   const data = asRecord(params?.["data"] ?? obj["data"]);
+  const method = asString(obj["method"]);
   const rawKind =
-    asString(obj["method"]) ??
-    asString(obj["event"]) ??
-    asString(obj["type"]) ??
+    (method && method.toLowerCase() !== "event" ? method : null) ??
     asString(params?.["type"]) ??
     asString(params?.["kind"]) ??
+    asString(obj["event"]) ??
+    asString(obj["type"]) ??
+    method ??
     "unknown";
   const kind = rawKind.toLowerCase();
   const isHeartbeat =
@@ -482,6 +484,31 @@ export class HerdrCoreClient implements AgentRuntime {
     return list;
   }
 
+  async getTerminalDetail(paneId: string): Promise<HerdrAgent | null> {
+    const trimmed = paneId.trim();
+    if (!trimmed) return null;
+    try {
+      const out = await this.runHc(["get", trimmed, "--json"]);
+      const detail = JSON.parse(out) as HcTerminalRow;
+      const mapped = mapHcTerminal(detail);
+      const cached = this.agents.get(trimmed);
+      const merged: HerdrAgent = cached
+        ? {
+            ...cached,
+            ...mapped,
+            cwd: mapped.cwd ?? cached.cwd,
+            agent: mapped.agent ?? cached.agent,
+            display_agent: mapped.display_agent ?? cached.display_agent,
+            labels: mapped.labels ?? cached.labels,
+          }
+        : mapped;
+      this.agents.set(merged.pane_id, merged);
+      return merged;
+    } catch {
+      return this.agents.get(trimmed) ?? null;
+    }
+  }
+
   async readAgent(target: string, lines = 160): Promise<string> {
     const trimmed = target.trim();
     const exactCached = trimmed ? this.agents.get(trimmed) : undefined;
@@ -710,6 +737,9 @@ export class HerdrCoreClient implements AgentRuntime {
             `${agent.agent_status}(turn=${agent.completion_seq ?? "-"}${bgTag})` +
             `${reason ? ` => READY(${reason})` : ""}`,
         );
+      }
+      if (agent.agent_status === "working" && prev?.status !== "working") {
+        this.listeners.onAgentWorking?.(agent);
       }
       if (reason) {
         this.listeners.onAgentReady?.({ agent, reason });
